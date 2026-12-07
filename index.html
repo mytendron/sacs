@@ -388,6 +388,19 @@ function createCore(store, opts) {
         depC += d; retC += rt;
         if (d - rt > 0) { r.manquantsCompte[c] = d - rt; manqC += d - rt; }
       });
+      // Départ compté à la main : les sacs comptés en plus sous une autre couleur viennent en déduction des manquants
+      // comptés ; si tout le départ a été compté (aucun QR, ex. caméra en panne), les sacs scannés au retour aussi.
+      // Sinon, un retour scanné après un départ compté créerait de faux écarts. Même couleur d'abord, puis les autres.
+      if (manqC > 0) {
+        var surplus = {};
+        Object.keys(couleurs).forEach(function (c) { var x = (r.retourCompte[c] || 0) - (r.departCompte[c] || 0); if (x > 0) surplus[c] = x; });
+        if (!r.departQr.length) r.horsListeQr.forEach(function (x) { var c = s(x.couleur) || 'inconnue'; surplus[c] = (surplus[c] || 0) + 1; });
+        var deduire = function (c, k) { var q = Math.min(k, r.manquantsCompte[c] || 0); if (q) { r.manquantsCompte[c] -= q; manqC -= q; if (!r.manquantsCompte[c]) delete r.manquantsCompte[c]; } return q; };
+        Object.keys(surplus).forEach(function (c) { surplus[c] -= deduire(c, surplus[c]); });
+        Object.keys(surplus).forEach(function (c) {
+          Object.keys(r.manquantsCompte).forEach(function (m) { if (surplus[c] > 0) surplus[c] -= deduire(m, surplus[c]); });
+        });
+      }
       r.nbDepart = r.departQr.length + depC;
       r.nbRetour = r.retourQr.length + retC;
       r.nbManquants = r.manquantsQr.length + manqC;
@@ -1172,11 +1185,24 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
 <script>
 (function () {
   'use strict';
-  var VERSION = '2.0.1';
+  var VERSION = '2.0.2';
   var COUL = COULEURS.slice();
   var ZONES_LIB = { EN_ROUTE: 'En route', STAGING: 'Staging (rolls)', DISPONIBLE: 'À disposition', NEUF: 'Neufs emballés', RETIRE: 'Retirés (abîmés)' };
   var STATUT_LIB = { A_PREPARER: 'À préparer', EN_ROUTE: 'En route', COMPLET: 'Complet', ECART: 'Écart', RETOUR_EN_COURS: 'Retour en cours' };
   var LS = window.localStorage;
+  // iPhone / iPad (y compris iPad qui se présente comme un Mac) : la caméra en direct y est fragile,
+  // surtout dans l'app ajoutée à l'écran d'accueil. On ne la démarre qu'au toucher, et on propose la photo.
+  var IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  function camAuto() { return LS.getItem('sacs_cam_auto') !== '0' && !IOS && !!window.Html5Qrcode; }
+  // Boutons caméra communs aux écrans de scan : scan en direct, lampe, et « Photo du QR » (appareil photo du téléphone).
+  function zoneCamera() {
+    return '<div id="reader"></div><div style="height:8px"></div>' +
+      '<div class="row" style="gap:8px"><button class="btn grow" id="camBtn" onclick="App.toggleCam()">📷 Démarrer le scan</button>' +
+      '<button class="btn small ghost hidden" id="torchBtn" style="min-width:64px" onclick="App.torche()">🔦</button></div>' +
+      '<label class="btn ghost" style="margin-top:8px;display:block;text-align:center;cursor:pointer">📸 Photo du QR' +
+      '<input type="file" id="photoQr" accept="image/*" capture="environment" style="display:none" onchange="App.photoQr(this)"></label>' +
+      '<div id="qrPhotoLecteur" style="display:none"></div>';
+  }
   var ROLE_LIB = { agent: 'Agent de quai', manager: 'Manager / Assistant manager', responsable: 'Responsable de site', admin: 'Administrateur' };
 
   function $(id) { return document.getElementById(id); }
@@ -1508,7 +1534,8 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
           (role('manager') ? 'Importez le plan de vagues avec le bouton « Plan du jour ».' : 'Demandez au manager d\'importer le plan de vagues.') + '</span></div>' : '') +
         '<button class="btn ghost" style="margin-bottom:12px" onclick="App.go(\'materiel\')">Matériels · inventaire mensuel</button>' +
         '<div class="grid2" style="margin-bottom:12px"><button class="btn ghost" onclick="App.soleil()">☀ Plein soleil</button>' +
-        '<button class="btn ghost" onclick="App.camAuto()">📷 Caméra auto : ' + (LS.getItem('sacs_cam_auto') === '0' ? 'non' : 'oui') + '</button></div>' +
+        (IOS ? '<button class="btn ghost" disabled title="Sur iPhone, la caméra démarre au toucher">📷 Caméra : au toucher</button></div>'
+          : '<button class="btn ghost" onclick="App.camAuto()">📷 Caméra auto : ' + (LS.getItem('sacs_cam_auto') === '0' ? 'non' : 'oui') + '</button></div>') +
         '<div class="card muted">Connecté : ' + esc(S.user.nom) + ' (' + esc(ROLE_LIB[S.user.role] || S.user.role) + ')' +
         (role('manager') ? ' · <a href="#" onclick="App.go(\'users\');return false">Utilisateurs</a>' : '') +
         ' · <a href="#" onclick="App.logout();return false">Déconnexion</a>' +
@@ -1554,9 +1581,7 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
         (r.retourFini ? '<div style="margin-top:8px"><b style="color:var(--ok)">Retour terminé ✔</b>' +
           (role('manager') ? ' <button class="btn small ghost" onclick="App.rouvrirRetour()">Rouvrir le retour</button>' : '') + '</div>' : '')) + '</div>' +
       '<div class="card" id="compteurCard"></div>' +
-      '<div id="reader"></div><div style="height:8px"></div>' +
-      '<div class="row" style="gap:8px"><button class="btn grow" id="camBtn" onclick="App.toggleCam()">📷 Démarrer le scan</button>' +
-      '<button class="btn small ghost hidden" id="torchBtn" style="min-width:64px" onclick="App.torche()">🔦</button></div>' +
+      zoneCamera() +
       '<div class="card" style="margin-top:12px"><b>QR abîmé ? Saisir le numéro</b><div class="row" style="margin-top:8px"><input id="manQr" class="grow" placeholder="N° du sac" autocomplete="off" autocapitalize="characters">' +
       '<button class="btn small" onclick="App.addManual()">Ajouter</button></div>' +
       '<label style="display:flex;gap:8px;align-items:center;color:var(--ink)"><input type="checkbox" id="manAbime" style="width:auto"> Signaler le QR à remplacer</label></div>' +
@@ -1574,8 +1599,8 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
     $('manQr').addEventListener('keydown', function (e) { if (e.key === 'Enter') App.addManual(); });
     if (S.date !== today()) $('view').insertAdjacentHTML('afterbegin', '<div class="bandeau-date">Journée du ' + frDate(S.date) + ' (pas aujourd\'hui)</div>');
     drawPending();
-    // La caméra démarre seule (réglable : « Caméra auto » sur l'accueil)
-    if (LS.getItem('sacs_cam_auto') !== '0' && window.Html5Qrcode) setTimeout(function () { if (S.current && S.current.screen === 'scan' && !S.scanner) App.toggleCam(); }, 150);
+    // La caméra démarre seule (réglable : « Caméra auto » sur l'accueil), sauf sur iPhone : au toucher seulement
+    if (camAuto()) setTimeout(function () { if (S.current && S.current.screen === 'scan' && !S.scanner) App.toggleCam(); }, 150);
   };
   // Compteur bien visible : roll 1 (9 sacs), roll oversize (1 à 3), au-delà = bags supp probables.
   function drawCompteur() {
@@ -1639,7 +1664,7 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
     sc.vus[qr] = 1;
     sc.sacs.push({ qr: qr, mode: mode, couleur: couleurDuQr(qr), qrAbime: !!abime });
     var sorti = sc.mode === 'DEPART' && S.day.enRoute && S.day.enRoute[qr] && S.day.enRoute[qr][0] !== sc.route.route ? S.day.enRoute[qr] : null;
-    var horsRoute = sc.mode === 'RETOUR' && !sc.route.departQr.some(function (d) { return d.qr === qr; });
+    var horsRoute = sc.mode === 'RETOUR' && sc.route.departQr.length > 0 && !sc.route.departQr.some(function (d) { return d.qr === qr; });   // départ compté à la main : pas d'alerte
     if (sorti) { flash(qr + ' : déjà sorti sur ' + sorti[0] + ' le ' + frDate(sorti[1]) + ' sans retour scanné', 'alerte'); bip('alerte'); }
     else if (horsRoute) { flash(qr + ' : pas parti sur cette route', 'alerte'); bip('alerte'); }
     else { flash('✔ ' + qr, 'ok'); bip('ok'); }
@@ -1731,9 +1756,7 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
         '<div id="lversBox" class="hidden"><label>Vers la zone</label><select id="lvers">' + zonesOpt + '</select></div>' +
         '<label>Motif (facultatif)</label><input id="lmotif" placeholder="ex. fermeture cassée"></div>') +
       '<div class="card" id="compteurCard"><div class="compteur"><b id="lnb">0</b><span class="muted">sac(s) scanné(s)</span></div></div>' +
-      '<div id="reader"></div><div style="height:8px"></div>' +
-      '<div class="row" style="gap:8px"><button class="btn grow" id="camBtn" onclick="App.toggleCam()">📷 Démarrer le scan</button>' +
-      '<button class="btn small ghost hidden" id="torchBtn" style="min-width:64px" onclick="App.torche()">🔦</button></div>' +
+      zoneCamera() +
       '<div class="card" style="margin-top:12px"><b>Saisir un code ou le grand numéro</b><div class="row" style="margin-top:8px"><input id="manQr" class="grow" placeholder="ex. 2149" autocomplete="off" autocapitalize="characters">' +
       '<button class="btn small" onclick="App.ajoutListe()">Ajouter</button></div></div>' +
       '<div id="lliste" class="list"></div><div id="lresultat"></div>');
@@ -1741,7 +1764,7 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
     S.onScan = function (txt) { ajouterListe(txt); };
     chargerQrConnus();
     dessinerListe();
-    if (LS.getItem('sacs_cam_auto') !== '0' && window.Html5Qrcode) setTimeout(function () { if (S.current && S.current.screen === 'stockScan' && !S.scanner) App.toggleCam(); }, 150);
+    if (camAuto()) setTimeout(function () { if (S.current && S.current.screen === 'stockScan' && !S.scanner) App.toggleCam(); }, 150);
   };
   function ajouterListe(txt) {
     var qr = String(txt || '').trim().toUpperCase(), L = S.liste;
@@ -2233,7 +2256,37 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
           if (navigator.wakeLock) navigator.wakeLock.request('screen').then(function (w) { S.wake = w; }).catch(function () {});
           try { var cap = sc.getRunningTrackCapabilities(); if (cap && cap.torch && $('torchBtn')) $('torchBtn').classList.remove('hidden'); } catch (e) {}
         })
-        .catch(function (e) { S.scanner = null; $('camBtn').textContent = '📷 Démarrer le scan'; flash('Caméra refusée ou indisponible. Autorisez la caméra pour ce site.', 'bad'); });
+        .then(function () {
+          // iPhone : caméra allumée mais image vide (bug connu des apps sur l'écran d'accueil) → proposer la photo.
+          setTimeout(function () {
+            var v = document.querySelector('#reader video');
+            if (S.scanner === sc && v && !v.videoWidth) flash('Pas d\'image de la caméra ? Utilisez « 📸 Photo du QR » juste en dessous.', 'warn');
+          }, 3500);
+        })
+        .catch(function (e) {
+          S.scanner = null; $('camBtn').textContent = '📷 Démarrer le scan';
+          try { sc.clear(); } catch (x) {}
+          var m = String((e && (e.name || e.message)) || e);
+          if (/NotAllowed|Permission|refus/i.test(m)) flash(IOS ? 'Caméra refusée. Réglages → Apps → Safari → Caméra : « Demander », puis réessayez. En attendant : « 📸 Photo du QR ».'
+            : 'Caméra refusée. Autorisez la caméra pour ce site, puis réessayez. En attendant : « 📸 Photo du QR ».', 'bad');
+          else flash('Caméra indisponible sur ce téléphone. Utilisez « 📸 Photo du QR » ou tapez le numéro.', 'bad');
+        });
+    },
+    // Lecture du QR sur une photo prise avec l'appareil photo du téléphone : marche même quand le scan en direct est bloqué.
+    photoQr: function (input) {
+      var f = input.files && input.files[0]; input.value = '';
+      if (!f) return;
+      if (!window.Html5Qrcode) return flash('Module de scan non chargé (réseau ?)', 'bad');
+      if (S.scanner) { stopScanner(); if ($('camBtn')) $('camBtn').textContent = '📷 Démarrer le scan'; }
+      flash('Lecture de la photo…');
+      var lecteur = new Html5Qrcode('qrPhotoLecteur', { verbose: false, formatsToSupport: [0] });
+      lecteur.scanFile(f, false).then(function (txt) {
+        try { lecteur.clear(); } catch (e) {}
+        if (S.onScan) S.onScan(txt); else if (S.scan) addBag(txt, 'SCAN');
+      }, function () {
+        try { lecteur.clear(); } catch (e) {}
+        flash('QR non lu sur la photo. Reprenez-la plus près et nette, ou tapez le grand numéro.', 'warn'); bip('doublon');
+      });
     },
     addManual: function () {
       var v = String($('manQr').value || '').trim().toUpperCase();
