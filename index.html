@@ -7,11 +7,11 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="apple-mobile-web-app-title" content="Sacs MT">
+<meta name="apple-mobile-web-app-title" content="MyT Log">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <link rel="icon" type="image/png" href="icon-192.png">
-<title>Suivi des sacs</title>
+<title>MyTendron Logistique</title>
 <script>
 /* ======================================================================
    RÉGLAGE UNIQUE : collez entre les guillemets l'adresse de votre
@@ -22,7 +22,7 @@ var API_URL = "https://script.google.com/macros/s/AKfycbxX45Vv0T1OE8de8f8ieRINUm
 /* Charte graphique : couleurs (codes #RRGGBB), nom affiché et logo
    (déposez le fichier logo.png à côté de index.html sur GitHub). */
 var THEME = {
-  nom: "My Tendron · Sacs",
+  nom: "MyTendron Logistique",
   principale: "#3a3a3a",   // anthracite My Tendron : bandeau, boutons
   accent: "#d9602f",       // orange My Tendron : bouton Retours, repères
   police: "Montserrat",    // police Google Fonts ; vide = police du téléphone
@@ -169,7 +169,7 @@ var THEME = {
 <header>
   <button id="backBtn" class="hidden" onclick="App.back()">‹</button>
   <img id="logo" class="hidden" alt="" style="height:30px;max-width:110px;object-fit:contain;background:#fff;border-radius:6px;padding:2px 4px">
-  <h1 id="title">Suivi des sacs</h1>
+  <h1 id="title">MyTendron Logistique</h1>
   <button id="netBtn" class="net hidden" onclick="App.go('file')"></button>
   <button id="refreshBtn" class="hidden" onclick="App.refresh()">↻</button>
 </header>
@@ -1172,7 +1172,7 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
 <script>
 (function () {
   'use strict';
-  var VERSION = '2.0.0';
+  var VERSION = '2.0.1';
   var COUL = COULEURS.slice();
   var ZONES_LIB = { EN_ROUTE: 'En route', STAGING: 'Staging (rolls)', DISPONIBLE: 'À disposition', NEUF: 'Neufs emballés', RETIRE: 'Retirés (abîmés)' };
   var STATUT_LIB = { A_PREPARER: 'À préparer', EN_ROUTE: 'En route', COMPLET: 'Complet', ECART: 'Écart', RETOUR_EN_COURS: 'Retour en cours' };
@@ -1464,7 +1464,7 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
   };
 
   Screens.login = function () {
-    setHeader((window.THEME && THEME.nom) || 'Suivi des sacs', false);
+    setHeader((window.THEME && THEME.nom) || 'MyTendron Logistique', false);
     render('<div class="login-wrap"><img class="login-logo" src="' + esc((window.THEME && THEME.logo) || window.LOGO_INTEGRE || '') + '" alt="">' +
       '<div class="card"><h2>Connexion</h2>' +
       '<label>Identifiant</label><input id="lgId" autocapitalize="none" autocomplete="username" value="' + esc(LS.getItem('sacs_last_id') || '') + '">' +
