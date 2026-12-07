@@ -81,6 +81,15 @@ var THEME = {
   .flash.ok { background:var(--ok); } .flash.bad { background:var(--bad); } .flash.warn { background:var(--warn); }
   .counter { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:8px 0; border-bottom:1px solid var(--line); }
   .counter:last-child { border-bottom:0; }
+  .recap .ligne { display:flex; align-items:center; gap:12px; padding:8px 0; border-bottom:1px solid var(--line); flex-wrap:wrap; }
+  .recap .ligne .coul { min-width:96px; font-size:18px; }
+  .recap .ligne .nb { font-size:28px; line-height:1; min-width:70px; font-variant-numeric:tabular-nums; }
+  .recap .ligne .det { color:var(--muted); font-size:14px; }
+  .recap .ligne.ok .nb { color:var(--ok); }
+  .recap .ligne.manque .nb { color:var(--bad); }
+  .recap .ligne.total { border-bottom:0; font-weight:700; }
+  .recap .aenv { color:var(--accent); font-weight:700; }
+  .recap .corr-in { width:96px; font-size:22px; font-weight:700; text-align:center; }
   .counter button { width:48px; height:44px; border-radius:12px; border:0; background:#e7ecf2; font-size:24px; font-weight:700; color:var(--ink); }
   .counter output { min-width:36px; text-align:center; font-size:20px; font-weight:700; font-variant-numeric:tabular-nums; }
   .dot { width:16px; height:16px; border-radius:50%; display:inline-block; border:1px solid rgba(0,0,0,.2); vertical-align:middle; }
@@ -360,13 +369,14 @@ function createCore(store, opts) {
 
     dayMv.forEach(function (m) {
       var r = getR(m), type = s(m.type), mode = s(m.mode);
+      if (type === 'DEPART' && (!r.departDebut || s(m.horodatage) < r.departDebut)) r.departDebut = s(m.horodatage);
       if (mode === 'COMPTAGE') {
         var c = s(m.couleur) || 'inconnue', bucket = type === 'DEPART' ? r.departCompte : r.retourCompte;
         bucket[c] = (bucket[c] || 0) + n(m.quantite);
       } else if (type === 'DEPART') {
-        r.departQr.push({ qr: s(m.qr), couleur: s(m.couleur), mode: mode, id: s(m.id), h: s(m.horodatage) });
+        r.departQr.push({ qr: s(m.qr), couleur: s(m.couleur), mode: mode, id: s(m.id), h: s(m.horodatage), par: s(m.par) });
       } else {
-        r.retourQr.push({ qr: s(m.qr), couleur: s(m.couleur), mode: mode, id: s(m.id) });
+        r.retourQr.push({ qr: s(m.qr), couleur: s(m.couleur), mode: mode, id: s(m.id), h: s(m.horodatage), par: s(m.par) });
       }
     });
 
@@ -538,9 +548,24 @@ function createCore(store, opts) {
     return { ok: true, par: me.identifiant };
   }
 
+  // Délai pendant lequel un agent peut encore corriger ce qu'il vient d'envoyer (au-delà : manager).
+  var DELAI_AGENT_MS = 15 * 60 * 1000;
+  function estManager(me) { return ROLES[me.role] >= ROLES.manager; }
+  function tropVieux(h) { var t = Date.parse(s(h)); return !t || opts.now().getTime() - t > DELAI_AGENT_MS; }
+  // Premier départ valable de la route (horodatage), ou '' si rien n'est parti.
+  function premierDepart(date, route) {
+    var h = '';
+    store.read('Mouvements', date).forEach(function (m) {
+      if (s(m.date) === date && s(m.route) === route && s(m.type) === 'DEPART' && !isTrue(m.annule) && (!h || s(m.horodatage) < h)) h = s(m.horodatage);
+    });
+    return h;
+  }
+
   function setBagsSupp(req) {
     var me = auth(req);
     var date = checkDate(req.date), route = normRoute(req.route);
+    // Départ validé depuis plus de 15 min : seul un manager peut encore modifier les bags supp.
+    if (!estManager(me)) { var p = premierDepart(date, route); if (p && tropVieux(p)) throw err('Départ déjà validé : seul un manager peut modifier les bags supp.'); }
     var val = Math.max(0, Math.round(n(req.valeur))), avant = 0;
     var nb = store.update('Routes', function (r) { return s(r.date) === date && s(r.route) === route; }, function (r) {
       avant = n(r.bags_supp); r.bags_supp = val; r.maj_le = nowIso(); r.maj_par = me.identifiant; return r;
@@ -642,14 +667,78 @@ function createCore(store, opts) {
     return { ok: true, retourFini: fini };
   }
 
+  // Un agent ne peut défaire que ses propres envois des 15 dernières minutes ; une facture validée bloque (sauf admin).
+  function verifierCorrection(me, lignes, date, route) {
+    if (!estManager(me)) {
+      lignes.forEach(function (m) {
+        if (s(m.par) !== me.identifiant || tropVieux(m.horodatage)) throw err('Correction réservée aux managers (au-delà de 15 minutes, ou envoi fait par un autre compte).');
+      });
+    }
+    if (me.role !== 'admin') {
+      var f = []; try { f = store.read('Facturation'); } catch (e) { }
+      if (f.some(function (x) { return s(x.date) === date && s(x.route) === route && s(x.facture_le); }))
+        throw err('Cette route est déjà refacturée au DSP : correction réservée à un admin.');
+    }
+  }
+  // Après une correction, la clôture déjà enregistrée de ce jour est recalculée (tableau de bord, export).
+  function majClotureSiFaite(date) {
+    var c = []; try { c = store.read('Clotures'); } catch (e) { }
+    if (c.some(function (x) { return s(x.date) === date; })) enregistrerCloture(date);
+  }
+
+  // Corriger le comptage sans QR d'une route : req.comptages = { couleur: nouveau total }.
+  // Rien n'est effacé : les anciennes lignes sont annulées et une ligne au bon total est ajoutée.
+  function corrigerComptage(req) {
+    var me = auth(req);
+    var date = checkDate(req.date), route = normRoute(req.route), type = s(req.type) === 'RETOUR' ? 'RETOUR' : 'DEPART';
+    var r = store.read('Routes').filter(function (x) { return s(x.date) === date && s(x.route) === route; })[0];
+    if (!r) throw err('Route inconnue pour cette date.');
+    var voulu = {};
+    Object.keys(req.comptages || {}).forEach(function (c) {
+      var k = normCouleur(c) || (s(c) === 'inconnue' ? 'inconnue' : '');
+      var q = Math.round(n(req.comptages[c]));
+      if (!k) throw err('Couleur inconnue : ' + c);
+      if (!(q >= 0) || q > 999) throw err('Nombre invalide pour ' + k + '.');
+      voulu[k] = q;
+    });
+    var actuelles = store.read('Mouvements', date).filter(function (m) {
+      return s(m.date) === date && s(m.route) === route && s(m.type) === type && s(m.mode) === 'COMPTAGE' && !isTrue(m.annule);
+    });
+    var avant = {}, aChanger = {};
+    actuelles.forEach(function (m) { var c = s(m.couleur) || 'inconnue'; avant[c] = (avant[c] || 0) + n(m.quantite); });
+    Object.keys(voulu).forEach(function (c) { if ((avant[c] || 0) !== voulu[c]) aChanger[c] = true; });
+    if (!Object.keys(aChanger).length) return { ok: true, modifie: 0 };
+    var lignes = actuelles.filter(function (m) { return aChanger[s(m.couleur) || 'inconnue']; });
+    verifierCorrection(me, lignes, date, route);
+    var ids = {}; lignes.forEach(function (m) { ids[s(m.id)] = true; });
+    if (lignes.length) store.update('Mouvements', function (m) { return !!ids[s(m.id)] && !isTrue(m.annule); }, function (m) {
+      m.annule = 'TRUE'; m.par = s(m.par) + ' (corrigé par ' + me.identifiant + ')'; return m;
+    }, date);
+    var h = nowIso(), ajout = [];
+    Object.keys(aChanger).forEach(function (c) {
+      if (voulu[c] > 0) ajout.push({ id: opts.uid(), horodatage: h, date: date, route: route, type: type, mode: 'COMPTAGE', qr: '', couleur: c,
+        quantite: voulu[c], chauffeur: s(r.chauffeur), dsp: s(r.dsp), par: me.identifiant, annule: '' });
+    });
+    if (ajout.length) store.append('Mouvements', ajout);
+    var apres = {}; Object.keys(aChanger).forEach(function (c) { apres[c] = voulu[c]; });
+    var av = {}; Object.keys(aChanger).forEach(function (c) { av[c] = avant[c] || 0; });
+    trace(me, 'Correction comptage ' + (type === 'DEPART' ? 'départ' : 'retour'), date, route, { avant: av, apres: apres });
+    majClotureSiFaite(date);
+    return { ok: true, modifie: Object.keys(aChanger).length };
+  }
+
   function annulerMouvement(req) {
-    var me = auth(req, 'manager');
+    var me = auth(req);
     var id = s(req.id), date = checkDate(req.date), qr = '', annule = null;
+    var cible = store.read('Mouvements', date).filter(function (m) { return s(m.id) === id && !isTrue(m.annule); })[0];
+    if (!cible) throw err('Mouvement introuvable.');
+    verifierCorrection(me, [cible], s(cible.date), s(cible.route));
     var nb = store.update('Mouvements', function (m) { return s(m.id) === id && !isTrue(m.annule); }, function (m) {
       qr = s(m.qr); annule = { type: s(m.type), route: s(m.route), qr: qr, couleur: s(m.couleur), quantite: s(m.quantite), par: s(m.par) }; m.annule = 'TRUE'; m.par = s(m.par) + ' (annulé par ' + me.identifiant + ')'; return m;
     }, date);
     if (!nb) throw err('Mouvement introuvable.');
     trace(me, 'Annulation', date, annule.route, annule);
+    majClotureSiFaite(s(cible.date));
     // Le sac reprend la zone de son dernier mouvement encore valable (ou « à disposition » s'il n'en a plus).
     if (qr) {
       var restants = store.read('Mouvements').filter(function (m) { return s(m.qr) === qr && !isTrue(m.annule); });
@@ -1082,13 +1171,13 @@ function createCore(store, opts) {
   var handlers = {
     login: login, changePin: changePin, getDay: getDay, importPlan: importPlan, saveRoute: saveRoute,
     deleteRoute: deleteRoute, setBagsSupp: setBagsSupp, saveMouvements: saveMouvements,
-    annulerMouvement: annulerMouvement, setRetourFini: setRetourFini, deconnecterPartout: deconnecterPartout, debloquer: debloquer, listUsers: listUsers, saveUser: saveUser,
+    annulerMouvement: annulerMouvement, corrigerComptage: corrigerComptage, setRetourFini: setRetourFini, deconnecterPartout: deconnecterPartout, debloquer: debloquer, listUsers: listUsers, saveUser: saveUser,
     getJournal: getJournal, getSlack: getSlack, setSlack: setSlack, testSlack: testSlack, cloturer: cloturer, getRapport: getRapport, getStats: getStats, getRefacturation: getRefacturation,
     validerFacturation: validerFacturation, mouvementStock: mouvementStock, importerSacs: importerSacs, getStock: getStock, listQr: listQr,
     marquerQrRemplace: marquerQrRemplace, saveInventaire: saveInventaire, getMateriel: getMateriel, saveInventaireMateriel: saveInventaireMateriel, saveEquipement: saveEquipement
   };
   var ecritures = { changePin: 1, importPlan: 1, saveRoute: 1, deleteRoute: 1, setBagsSupp: 1,
-    saveMouvements: 1, annulerMouvement: 1, setRetourFini: 1, deconnecterPartout: 1, mouvementStock: 1, importerSacs: 1,
+    saveMouvements: 1, annulerMouvement: 1, corrigerComptage: 1, setRetourFini: 1, deconnecterPartout: 1, mouvementStock: 1, importerSacs: 1,
     marquerQrRemplace: 1, saveInventaire: 1, setSlack: 1, cloturer: 1, validerFacturation: 1, saveUser: 1, saveInventaireMateriel: 1, saveEquipement: 1 };
 
   return {
@@ -1185,7 +1274,7 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
 <script>
 (function () {
   'use strict';
-  var VERSION = '2.0.2';
+  var VERSION = '2.1.0';
   var COUL = COULEURS.slice();
   var ZONES_LIB = { EN_ROUTE: 'En route', STAGING: 'Staging (rolls)', DISPONIBLE: 'À disposition', NEUF: 'Neufs emballés', RETIRE: 'Retirés (abîmés)' };
   var STATUT_LIB = { A_PREPARER: 'À préparer', EN_ROUTE: 'En route', COMPLET: 'Complet', ECART: 'Écart', RETOUR_EN_COURS: 'Retour en cours' };
@@ -1581,6 +1670,7 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
         (r.retourFini ? '<div style="margin-top:8px"><b style="color:var(--ok)">Retour terminé ✔</b>' +
           (role('manager') ? ' <button class="btn small ghost" onclick="App.rouvrirRetour()">Rouvrir le retour</button>' : '') + '</div>' : '')) + '</div>' +
       '<div class="card" id="compteurCard"></div>' +
+      '<div class="card recap" id="recapCard"></div>' +
       zoneCamera() +
       '<div class="card" style="margin-top:12px"><b>QR abîmé ? Saisir le numéro</b><div class="row" style="margin-top:8px"><input id="manQr" class="grow" placeholder="N° du sac" autocomplete="off" autocapitalize="characters">' +
       '<button class="btn small" onclick="App.addManual()">Ajouter</button></div>' +
@@ -1588,13 +1678,14 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
       '<div class="card"><b>Sacs sans QR code : comptage par couleur</b>' + COUL.map(function (c) {
         return '<div class="counter"><span><span class="dot c-' + c + '"></span> ' + c + '</span><span class="row"><button onclick="App.count(\'' + c + '\',-1)">−</button><output id="cnt-' + c + '">0</output><button onclick="App.count(\'' + c + '\',1)">+</button></span></div>';
       }).join('') + '</div>' +
-      (dep ? '<div class="card"><div class="counter"><span><b>Bags supp</b><br><span class="muted">sacs ajoutés quand tout est plein</span></span><span class="row"><button onclick="App.bagSupp(-1)">−</button><output id="bsupp">' + r.bags_supp + '</output><button onclick="App.bagSupp(1)">+</button></span></div></div>' : '') +
+      (dep ? (bagsSuppVerrou(r) ? '<div class="card"><div class="counter"><span><b>Bags supp</b><br><span class="muted">Départ validé : modification par un manager</span></span><output id="bsupp">' + r.bags_supp + '</output></div></div>'
+        : '<div class="card"><div class="counter"><span><b>Bags supp</b><br><span class="muted">sacs ajoutés quand tout est plein</span></span><span class="row"><button onclick="App.bagSupp(-1)">−</button><output id="bsupp">' + r.bags_supp + '</output><button onclick="App.bagSupp(1)">+</button></span></div></div>') : '') +
       '<h2>À envoyer (<span id="nPend">0</span>)</h2><div id="pending" class="list"></div>' +
       (dep ? '' : '<h2>Sacs encore attendus</h2><div id="attendus"></div>') +
       '<h2>Déjà enregistrés (' + deja.length + ')</h2><div class="list">' + (deja.length ? deja.map(function (x) {
         return '<div class="item"><span class="dot c-' + esc(x.couleur || 'inconnue') + '"></span><span class="grow">' + esc(x.qr) + ' <span class="muted">' + (x.mode === 'MANUEL' ? 'saisi' : '') + (x.enAttente ? ' · ⏳ envoi en attente' : '') + '</span></span>' +
-          (role('manager') && !x.enAttente ? '<button class="x" title="Annuler" onclick="App.cancelMv(\'' + jsq(x.id) + '\')">✕</button>' : '') + '</div>';
-      }).join('') : '<div class="item muted">Aucun</div>') + '</div>' + comptesDeja(r, dep)
+          (peutAnnuler(x) ? '<button class="x" title="Annuler" onclick="App.cancelMv(\'' + jsq(x.id) + '\')">✕</button>' : '') + '</div>';
+      }).join('') : '<div class="item muted">Aucun</div>') + '</div>'
     );
     $('manQr').addEventListener('keydown', function (e) { if (e.key === 'Enter') App.addManual(); });
     if (S.date !== today()) $('view').insertAdjacentHTML('afterbegin', '<div class="bandeau-date">Journée du ' + frDate(S.date) + ' (pas aujourd\'hui)</div>');
@@ -1619,9 +1710,49 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
         '<div class="jauge"><i style="width:' + (att ? Math.min(100, total / att * 100) : 0) + '%"></i></div>';
     }
   }
-  function comptesDeja(r, dep) {
-    var c = dep ? r.departCompte : r.retourCompte, k = Object.keys(c);
-    return k.length ? '<p class="muted">Déjà comptés sans QR : ' + k.map(function (x) { return x + ' ' + c[x]; }).join(', ') + '</p>' : '';
+  // Bags supp : un agent ne peut plus les modifier 15 min après le premier départ validé (règle aussi vérifiée par le serveur).
+  function peutAnnuler(x) {
+    if (x.enAttente || !x.id) return false;
+    return role('manager') || (S.user && x.par === S.user.identifiant && Date.now() - Date.parse(x.h) <= 15 * 60 * 1000);
+  }
+  function bagsSuppVerrou(r) {
+    return !role('manager') && !!r.departDebut && Date.now() - Date.parse(r.departDebut) > 15 * 60 * 1000;
+  }
+  // Récap de la route par couleur : départ = total (dont sans QR) ; retour = rentrés / partis. En orange : pas encore envoyé.
+  function parCouleur(liste, compte) {
+    var o = {};
+    liste.forEach(function (x) { var c = x.couleur || 'inconnue'; o[c] = (o[c] || 0) + 1; });
+    Object.keys(compte || {}).forEach(function (c) { o[c] = (o[c] || 0) + (compte[c] || 0); });
+    return o;
+  }
+  function drawRecap() {
+    var sc = S.scan, r = sc.route, el = $('recapCard'); if (!el) return;
+    var dep = sc.mode === 'DEPART';
+    var partis = parCouleur(r.departQr, r.departCompte), rentres = parCouleur(r.retourQr, r.retourCompte);
+    var enr = dep ? partis : rentres, sansQr = dep ? r.departCompte : r.retourCompte, pend = parCouleur(sc.sacs, sc.comptages);
+    var couleurs = COUL.concat(['inconnue']).filter(function (c) { return (enr[c] || 0) + (pend[c] || 0) + (dep ? 0 : partis[c] || 0) > 0; });
+    var tE = 0, tP = 0, tA = 0;
+    var lignes = couleurs.map(function (c) {
+      var e = enr[c] || 0, p = pend[c] || 0, a = partis[c] || 0, cls = '';
+      tE += e; tP += p; tA += a;
+      if (!dep && a) cls = e + p >= a ? ' ok' : ' manque';
+      return '<div class="ligne' + cls + '"><span class="coul"><span class="dot c-' + esc(c) + '"></span> ' + esc(c) + '</span>' +
+        '<b class="nb">' + e + (dep ? '' : ' / ' + a) + '</b><span class="det">' +
+        (dep ? (sansQr[c] ? 'dont ' + sansQr[c] + ' sans QR' : '') : (sansQr[c] ? 'dont ' + sansQr[c] + ' sans QR · ' : '') + 'rentrés / partis') +
+        (p ? ' <span class="aenv">+' + p + ' à envoyer</span>' : '') + '</span></div>';
+    }).join('');
+    var corrigeable = Object.keys(sansQr).some(function (c) { return sansQr[c] > 0; });
+    el.innerHTML = '<b>Récap de la route par couleur</b>' +
+      (lignes ? lignes + '<div class="ligne total"><span class="coul">Total</span><b class="nb">' + tE + (dep ? '' : ' / ' + tA) + '</b><span class="det">' +
+        (tP ? '<span class="aenv">+' + tP + ' à envoyer</span>' : '') + '</span></div>' : '<p class="muted">Aucun sac enregistré sur cette route.</p>') +
+      (sc.corr ? editeurCorrection(sansQr) : corrigeable ? '<button class="btn small ghost" style="margin-top:10px" onclick="App.ouvrirCorrection()">Corriger le comptage sans QR</button>' : '');
+  }
+  function editeurCorrection(sansQr) {
+    return '<div class="corr"><p class="muted">Tapez le bon nombre de sacs sans QR pour chaque couleur, puis enregistrez. Les managers peuvent tout corriger ; un agent, ses propres envois pendant 15 minutes.</p>' +
+      COUL.concat(Object.keys(sansQr).filter(function (c) { return COUL.indexOf(c) < 0; })).map(function (c) {
+        return '<div class="counter"><span><span class="dot c-' + esc(c) + '"></span> ' + esc(c) + '</span><input type="number" inputmode="numeric" min="0" max="999" class="corr-in" data-c="' + esc(c) + '" value="' + (sansQr[c] || 0) + '"></div>';
+      }).join('') +
+      '<div class="grid2" style="margin-top:10px"><button class="btn ok" onclick="App.corrigerComptage()">Enregistrer la correction</button><button class="btn ghost" onclick="App.fermerCorrection()">Annuler</button></div></div>';
   }
   function pendKey() { return 'sacs_pend_' + S.date + '_' + S.scan.route.route + '_' + S.scan.mode; }
   function persistPending() {
@@ -1651,6 +1782,7 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
     var lib = 'Valider ' + total + ' sac' + (total > 1 ? 's' : '');
     var peutTerminer = sc.mode === 'RETOUR' && !sc.route.retourFini && (sc.route.nbDepart > 0 || total > 0);
     drawCompteur();
+    drawRecap();
     setBar((total ? '<button class="btn ok" onclick="App.sendScan()">' + lib + '</button>' : '') +
       (peutTerminer ? '<button class="btn ghost" style="margin-top:8px" onclick="App.sendScan(true)">' + (total ? lib + ' et terminer le retour' : 'Terminer le retour de cette route') + '</button>' : ''));
     persistPending();
@@ -2330,6 +2462,24 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
       sc.sacs = []; sc.comptages = {}; sc.envoi = null;
       flash('✔ ' + libelle, 'ok'); bip('ok');
       App.back();
+    },
+    ouvrirCorrection: function () { S.scan.corr = true; drawRecap(); },
+    fermerCorrection: function () { S.scan.corr = false; drawRecap(); },
+    corrigerComptage: function () {
+      var sc = S.scan, r = sc.route, comptages = {}, faux = false;
+      document.querySelectorAll('.corr-in').forEach(function (i) {
+        var v = Number(i.value);
+        if (i.value === '' || !(v >= 0) || v > 999 || Math.round(v) !== v) faux = true;
+        comptages[i.getAttribute('data-c')] = v;
+      });
+      if (faux) return flash('Nombre invalide : tapez un entier entre 0 et 999', 'warn');
+      var enAttente = fileEnvoi().some(function (o) { return o.payload.date === S.date && o.payload.route === r.route && o.action === 'saveMouvements'; });
+      if (enAttente) return flash('Un envoi de cette route est encore en attente : réessayez quand il est parti (bouton En ligne).', 'warn');
+      api('corrigerComptage', { date: S.date, route: r.route, type: sc.mode, comptages: comptages }).then(function (res) {
+        flash(res.modifie ? '✔ Comptage corrigé' : 'Aucun changement', 'ok');
+        sc.corr = false;
+        loadDay(true).then(function () { go('scan', S.current.params, true); });
+      }).catch(showError);
     },
     rouvrirRetour: function () {
       var r = S.scan.route;
