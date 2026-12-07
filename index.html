@@ -93,6 +93,10 @@ var THEME = {
   .y-abs { background:#fbe1e1; color:var(--bad); } .y-att { background:#eef1f5; color:var(--ink); }
   .y-A_VENIR { background:#eef1f5; color:var(--muted); } .y-WAITING { background:#fff1e0; color:var(--warn); } .y-COMPLETE { background:#dde9f8; color:var(--info); } .y-LOADING { background:#e3f4ea; color:var(--ok); }
   .btn.yardbtn { background:#1f3b57; }
+  .ytuile .ynom { font-size:12px; color:var(--ink); max-width:100%; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+  .ytuile.ydep { border-color:var(--warn); border-width:3px; box-shadow:0 0 0 2px #fff1e0 inset; }
+  .ytuile .yorig { font-size:11px; color:var(--warn); font-weight:700; } .ytuile .yapres { font-size:11px; color:var(--info); font-weight:700; }
+  .y-dep { background:#fff1e0; color:var(--warn); }
   @media (min-width: 900px) { .ytuiles { grid-template-columns:repeat(6,1fr); } }
   .recap .ligne { display:flex; align-items:center; gap:12px; padding:8px 0; border-bottom:1px solid var(--line); flex-wrap:wrap; }
   .recap .ligne .coul { min-width:96px; font-size:18px; }
@@ -1218,13 +1222,15 @@ function createCore(store, opts) {
   }
   function triNaturel(a, b) { return String(a).localeCompare(String(b), 'fr', { numeric: true }); }
   function etatYard(date) {
-    var evts = evenementsYard(date), etats = etatRoutesYard(date, evts), parVague = {};
+    var evts = evenementsYard(date), etats = etatRoutesYard(date, evts), parVague = {}, chg = changementsYard(evts), retirees = [];
     store.read('Routes').filter(function (r) { return s(r.date) === date; }).forEach(function (r) {
-      var v = s(r.vague) || 'Sans vague';
+      var v = s(r.vague) || 'Sans vague', c = chg[s(r.route)] || {};
+      if (c.retiree) { retirees.push({ route: s(r.route), vague: v, dsp: s(r.dsp), chauffeur: s(r.chauffeur), id: c.retiree.id, heure: heureParis(c.retiree.h), par: c.retiree.par }); return; }
       var g = parVague[v] = parVague[v] || { vague: v, waiting: s(r.arrivee_waiting), loading: s(r.arrivee_loading), routes: [], complete: null, go: null };
       var e = etats[s(r.route)] || {}, arr = e.etat === 'ARRIVEE' ? heureParis(e.h) : '';
       g.routes.push({ route: s(r.route), dsp: s(r.dsp), chauffeur: s(r.chauffeur), etat: e.etat || 'ATTENDUE', h: e.h || '', heure: arr, par: e.par || '',
-        retard: arr ? retardMin(s(r.arrivee_waiting), arr) : 0 });
+        retard: arr ? retardMin(s(r.arrivee_waiting), arr) : 0,
+        origine: c.ajoutee ? 'ajoutée' : c.initiale && c.initiale !== v ? c.initiale : '' });
     });
     var signalements = [];
     evts.forEach(function (e) {
@@ -1237,6 +1243,7 @@ function createCore(store, opts) {
     var vagues = Object.keys(parVague).map(function (k) {
       var g = parVague[k];
       g.routes.sort(function (a, b) { return triNaturel(a.route, b.route); });
+      if (g.go) g.routes.forEach(function (r) { if (r.h && r.h > g.go.h) r.apresGo = true; });
       g.attendues = g.routes.length;
       g.arrivees = g.routes.filter(function (r) { return r.etat === 'ARRIVEE'; }).length;
       g.absentes = g.routes.filter(function (r) { return r.etat === 'ABSENTE'; }).length;
@@ -1244,7 +1251,20 @@ function createCore(store, opts) {
       g.statut = g.go ? 'LOADING' : g.complete ? 'COMPLETE' : g.arrivees || g.absentes ? 'WAITING' : 'A_VENIR';
       return g;
     }).sort(function (a, b) { var x = minutesDe(a.waiting), y = minutesDe(b.waiting); return x !== null && y !== null && x !== y ? x - y : triNaturel(a.vague, b.vague); });
-    return { date: date, vagues: vagues, signalements: signalements };
+    return { date: date, vagues: vagues, signalements: signalements, retirees: retirees };
+  }
+  // Changements de vague faits par le Yard : vague initiale (1er déplacement), route ajoutée, route retirée (dernier état).
+  function changementsYard(evts) {
+    var o = {};
+    evts.forEach(function (e) {
+      var t = s(e.type), r = s(e.route), c;
+      if (t !== 'DEPLACEE' && t !== 'AJOUTEE' && t !== 'RETIREE') return;
+      c = o[r] = o[r] || {};
+      if (t === 'DEPLACEE') { if (!c.initiale && !c.ajoutee) c.initiale = s(e.valeur); c.retiree = null; }
+      if (t === 'AJOUTEE') { c.ajoutee = true; c.retiree = null; }
+      if (t === 'RETIREE') c.retiree = { id: s(e.id), h: s(e.horodatage), par: s(e.par) };
+    });
+    return o;
   }
   function getYard(req) {
     var me = auth(req), date = checkDate(req.date), y = etatYard(date);
@@ -1301,32 +1321,84 @@ function createCore(store, opts) {
     ajouterYard(lignes, envoi);
     trace(me, action === 'GO' ? 'Yard : GO Loading' : 'Yard : vague complète', date, '', { vague: vague, presents: g.arrivees + '/' + g.attendues, manquantes: manquantes });
     var slack = false;
-    if (action === 'GO') {
+    try {
       var apres = etatYard(date), gg = apres.vagues.filter(function (x) { return x.vague === vague; })[0];
-      try { slack = envoyerSlackAm(messageGo(apres, gg, me)); } catch (e) { slack = false; }
-    }
+      slack = envoyerSlackAm(action === 'GO' ? messageGo(apres, gg, me, !g.complete) : messageComplete(apres, gg, me));
+    } catch (e) { slack = false; }
     return { ok: true, slack: slack };
   }
+  // Ajouter une route à une vague (route du plan déplacée, ou nouvelle route) ou l'en retirer : Yard ou manager.
+  function yardRoute(req) {
+    var me = auth(req), date = checkDate(req.date), route = normRoute(req.route), op = s(req.op), vague = s(req.vague), envoi = numEnvoi(req);
+    if (!peutGo(me)) throw err('Réservé au Yard et aux managers.');
+    if (!route) throw err('Code route obligatoire.');
+    if (op !== 'PLACER' && op !== 'RETIRER') throw err('Action inconnue.');
+    if (dejaRecuYard(date, envoi)) return { dejaRecu: true };
+    var routes = store.read('Routes').filter(function (x) { return s(x.date) === date; });
+    var r = routes.filter(function (x) { return s(x.route) === route; })[0];
+    if (op === 'RETIRER') {
+      if (!r) throw err('Route ' + route + ' absente du plan du ' + date + '.');
+      ajouterYard([{ date: date, vague: s(r.vague) || 'Sans vague', route: route, type: 'RETIREE', valeur: '', commentaire: '', par: me.identifiant }], envoi);
+      trace(me, 'Yard : route retirée', date, route, { vague: s(r.vague) });
+      return { ok: true };
+    }
+    if (!vague) throw err('Indiquez la vague.');
+    var modele = routes.filter(function (x) { return (s(x.vague) || 'Sans vague') === vague && s(x.route) !== route; })[0] || {};
+    var chauffeur = s(req.chauffeur), dsp = s(req.dsp).toUpperCase();
+    if (!r) {
+      if (!dsp) throw err('DSP obligatoire pour une nouvelle route.');
+      store.append('Routes', [{ date: date, route: route, vague: vague, arrivee_waiting: s(modele.arrivee_waiting), arrivee_loading: s(modele.arrivee_loading),
+        dsp: dsp, chauffeur: chauffeur, bags_supp: 0, source: 'yard', maj_le: nowIso(), maj_par: me.identifiant }]);
+      ajouterYard([{ date: date, vague: vague, route: route, type: 'AJOUTEE', valeur: '', commentaire: dsp + (chauffeur ? ' · ' + chauffeur : ''), par: me.identifiant }], envoi);
+      trace(me, 'Yard : route ajoutée', date, route, { vague: vague, dsp: dsp, chauffeur: chauffeur });
+      return { ok: true, creee: true };
+    }
+    var de = s(r.vague) || 'Sans vague';
+    store.update('Routes', function (x) { return s(x.date) === date && s(x.route) === route; }, function (x) {
+      x.vague = vague; if (modele.route) { x.arrivee_waiting = s(modele.arrivee_waiting); x.arrivee_loading = s(modele.arrivee_loading); }
+      if (chauffeur) x.chauffeur = chauffeur; x.maj_le = nowIso(); x.maj_par = me.identifiant; return x;
+    });
+    ajouterYard([{ date: date, vague: vague, route: route, type: 'DEPLACEE', valeur: de, commentaire: chauffeur, par: me.identifiant }], envoi);
+    trace(me, 'Yard : route changée de vague', date, route, { de: de, vers: vague, chauffeur: chauffeur || s(r.chauffeur) });
+    return { ok: true };
+  }
   function envoyerSlackAm(texte) { return !!(opts.slack && (opts.slack.get('AM') || opts.slack.get()) && opts.slack.envoyer(texte, 'AM')); }
+  function nomDa(r) { return r.chauffeur ? ', ' + r.chauffeur : ''; }
   function lignesManquantes(g) {
     var l = [];
     g.routes.forEach(function (r) {
-      if (r.etat === 'ABSENTE') l.push('• ' + r.route + ' (' + r.dsp + ') : *route absente* (DA manquant)');
-      else if (r.etat !== 'ARRIVEE') l.push('• ' + r.route + ' (' + r.dsp + ') : non pointée');
+      if (r.etat === 'ABSENTE') l.push('• ' + r.route + ' (' + r.dsp + nomDa(r) + ') : *route absente* (DA manquant)');
+      else if (r.etat !== 'ARRIVEE') l.push('• ' + r.route + ' (' + r.dsp + nomDa(r) + ') : non pointée');
     });
     return l;
   }
-  function messageGo(y, g, me) {
-    var ok = g.arrivees === g.attendues;
-    var l = [(ok ? ':white_check_mark: *' + g.vague + ' complète*' : ':warning: *' + g.vague + ' : ' + (g.attendues - g.arrivees) + ' route(s) manquante(s)*') +
-      ' · GO Loading ' + (g.go ? g.go.heure : '') + (g.loading ? ' (prévu ' + g.loading + ')' : '') + ' · par ' + me.nom,
-      g.arrivees + '/' + g.attendues + ' routes en Waiting'];
-    l = l.concat(lignesManquantes(g));
+  function lignesChangements(g) {
+    return g.routes.filter(function (r) { return r.origine; }).map(function (r) {
+      return '↪ ' + r.route + ' (' + r.dsp + nomDa(r) + ') : ' + (r.origine === 'ajoutée' ? 'ajoutée par le Yard' : 'venue de ' + r.origine);
+    });
+  }
+  function detailsVague(y, g, l) {
+    l = l.concat(lignesManquantes(g), lignesChangements(g));
     if (g.complete && g.complete.motif) l.push('Motif : ' + g.complete.motif);
     var ret = g.routes.filter(function (r) { return r.retard >= 5; });
     if (ret.length) l.push(':hourglass: Retards : ' + ret.map(function (r) { return r.route + ' +' + r.retard + ' min'; }).join(', '));
     var sig = y.signalements.filter(function (x) { return x.vague === g.vague; });
     if (sig.length) l.push(':memo: Signalements : ' + sig.map(function (x) { return (x.route || 'vague') + ' ' + x.categorie + (x.commentaire ? ' (' + x.commentaire + ')' : ''); }).join(' · '));
+    return l;
+  }
+  // Message à « Vague complète » : complète, ou validée avec les routes manquantes.
+  function messageComplete(y, g, me) {
+    var ok = g.arrivees === g.attendues;
+    return detailsVague(y, g, [(ok ? ':white_check_mark: *' + g.vague + ' complète*' : ':warning: *' + g.vague + ' validée : ' + (g.attendues - g.arrivees) + ' route(s) manquante(s)*') +
+      ' · ' + (g.complete ? g.complete.heure : '') + ' · par ' + me.nom, g.arrivees + '/' + g.attendues + ' routes en Waiting']).join('\n');
+  }
+  // Message au GO : « Vague X entre en Loading » (avec le détail si la vague n'avait pas été validée avant).
+  function messageGo(y, g, me, sansValidation) {
+    var tete = ':truck: *' + g.vague + ' entre en Loading* · ' + (g.go ? g.go.heure : '') + (g.loading ? ' (prévu ' + g.loading + ')' : '') + ' · par ' + me.nom;
+    var l = [tete, g.arrivees + '/' + g.attendues + ' routes en Waiting'];
+    var apres = g.routes.filter(function (r) { return g.complete && r.h && r.h > g.complete.h; });
+    if (sansValidation) return detailsVague(y, g, l).join('\n');
+    if (apres.length) l.push('Depuis la validation : ' + apres.map(function (r) { return r.route + ' ' + (r.etat === 'ARRIVEE' ? 'arrivée' : 'absente'); }).join(', '));
     return l.join('\n');
   }
   function messageRecapYard(y) {
@@ -1336,11 +1408,12 @@ function createCore(store, opts) {
       tot += g.attendues; arr += g.arrivees; abs += g.absentes;
       l.push((g.go ? ':white_check_mark: ' : ':hourglass: ') + g.vague + ' : ' + g.arrivees + '/' + g.attendues +
         (g.go ? ' · GO ' + g.go.heure + (g.loading ? ' (prévu ' + g.loading + ', ' + (retardMin(g.loading, g.go.heure) ? '+' + retardMin(g.loading, g.go.heure) + ' min' : 'à l\'heure') + ')' : '') : ' · pas de GO'));
-      lignesManquantes(g).forEach(function (x) { l.push('   ' + x); });
+      lignesManquantes(g).concat(lignesChangements(g)).forEach(function (x) { l.push('   ' + x); });
     });
     l.splice(1, 0, arr + '/' + tot + ' routes en Waiting · ' + abs + ' absente(s)');
     var ret = []; y.vagues.forEach(function (g) { g.routes.forEach(function (r) { if (r.retard >= 5) ret.push(r.route + ' +' + r.retard + ' min'); }); });
     if (ret.length) l.push(':hourglass: Retards : ' + ret.join(', '));
+    if (y.retirees.length) l.push(':x: Retirées par le Yard : ' + y.retirees.map(function (r) { return r.route + ' (' + r.vague + ')'; }).join(', '));
     if (y.signalements.length) {
       l.push(':memo: *Signalements (' + y.signalements.length + ')*');
       y.signalements.forEach(function (x) { l.push('• ' + x.heure + ' ' + (x.route || x.vague) + ' : ' + x.categorie + (x.commentaire ? ' (' + x.commentaire + ')' : '') + ' · ' + x.par); });
@@ -1393,12 +1466,12 @@ function createCore(store, opts) {
     getJournal: getJournal, getSlack: getSlack, setSlack: setSlack, testSlack: testSlack, cloturer: cloturer, getRapport: getRapport, getStats: getStats, getRefacturation: getRefacturation,
     validerFacturation: validerFacturation, mouvementStock: mouvementStock, importerSacs: importerSacs, getStock: getStock, listQr: listQr,
     marquerQrRemplace: marquerQrRemplace, saveInventaire: saveInventaire, getMateriel: getMateriel, saveInventaireMateriel: saveInventaireMateriel, saveEquipement: saveEquipement,
-    getYard: getYard, yardPointer: yardPointer, yardSignaler: yardSignaler, yardVague: yardVague, yardRecapSlack: yardRecapSlack, annulerYard: annulerYard, setYardCategories: setYardCategories
+    getYard: getYard, yardPointer: yardPointer, yardSignaler: yardSignaler, yardVague: yardVague, yardRoute: yardRoute, yardRecapSlack: yardRecapSlack, annulerYard: annulerYard, setYardCategories: setYardCategories
   };
   var ecritures = { changePin: 1, importPlan: 1, saveRoute: 1, deleteRoute: 1, setBagsSupp: 1,
     saveMouvements: 1, annulerMouvement: 1, corrigerComptage: 1, setRetourFini: 1, deconnecterPartout: 1, mouvementStock: 1, importerSacs: 1,
     marquerQrRemplace: 1, saveInventaire: 1, setSlack: 1, cloturer: 1, validerFacturation: 1, saveUser: 1, saveInventaireMateriel: 1, saveEquipement: 1,
-    yardPointer: 1, yardSignaler: 1, yardVague: 1, yardRecapSlack: 1, annulerYard: 1, setYardCategories: 1 };
+    yardPointer: 1, yardSignaler: 1, yardVague: 1, yardRoute: 1, yardRecapSlack: 1, annulerYard: 1, setYardCategories: 1 };
 
   return {
     handle: function (req, withLock) {
@@ -1494,7 +1567,7 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
 <script>
 (function () {
   'use strict';
-  var VERSION = '2.2.0';
+  var VERSION = '2.3.0';
   var COUL = COULEURS.slice();
   var ZONES_LIB = { EN_ROUTE: 'En route', STAGING: 'Staging (rolls)', DISPONIBLE: 'À disposition', NEUF: 'Neufs emballés', RETIRE: 'Retirés (abîmés)' };
   var STATUT_LIB = { A_PREPARER: 'À préparer', EN_ROUTE: 'En route', COMPLET: 'Complet', ECART: 'Écart', RETOUR_EN_COURS: 'Retour en cours' };
@@ -1772,6 +1845,7 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
     if (op.action === 'setBagsSupp') r.bags_supp = p.valeur;
     if (op.action === 'setRetourFini') r.retourFini = p.valeur !== false;
     if (op.action === 'yardPointer') r.yard = p.etat === 'ATTENDUE' ? null : { etat: p.etat };
+    if (op.action === 'yardRoute' && p.op === 'PLACER') r.vague = p.vague;
     if (op.action !== 'saveMouvements') return;
     var dep = p.type === 'DEPART', liste = dep ? r.departQr : r.retourQr;
     (p.sacs || []).forEach(function (x) {
@@ -1834,7 +1908,7 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
         '</div>' +
         '<div class="homebtns"><div class="grid2" style="margin-bottom:12px"><button class="btn big" onclick="App.go(\'routes\',{mode:\'DEPART\'})">Départs</button>' +
         '<button class="btn big accent" onclick="App.go(\'routes\',{mode:\'RETOUR\'})">Retours</button></div>' +
-        '<button class="btn big yardbtn" style="margin-bottom:12px" onclick="App.go(\'yard\')">Yard · vagues</button>' +
+        '<button class="btn big yardbtn" style="margin-bottom:12px" onclick="App.go(\'yard\')">Yard · tableau de bord AM</button>' +
         '<div class="grid2" style="margin-bottom:12px"><button class="btn ghost" onclick="App.go(\'ecarts\')">Écarts</button>' +
         '<button class="btn ghost" onclick="App.go(\'bagsupp\')">Bags supp (' + t.bagsSupp + ')</button></div>' +
         '<div class="grid2" style="margin-bottom:12px"><button class="btn ghost" onclick="App.go(\'stock\')">Stock</button>' +
@@ -2472,10 +2546,48 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
       if (p.etape === 'GO') g.go = h;
       recalcVague(g);
     });
+    if (op.action === 'yardRoute') deplacerRouteYard(y, p);
   }
+  // Ajout / changement de vague / retrait d'une route, appliqué tout de suite à l'écran.
+  function deplacerRouteYard(y, p) {
+    y.retirees = y.retirees || [];
+    var r = null, de = '';
+    y.vagues.forEach(function (g) {
+      g.routes = g.routes.filter(function (x) { if (x.route !== p.route) return true; r = x; de = g.vague; return false; });
+      recalcVague(g);
+    });
+    y.retirees = y.retirees.filter(function (x) { if (x.route !== p.route) return true; if (!r) { r = { route: x.route, dsp: x.dsp, chauffeur: x.chauffeur, etat: 'ATTENDUE', origine: x.origine || '' }; de = x.vague; } return false; });
+    if (p.op === 'RETIRER') { if (r) y.retirees.push({ route: r.route, vague: de, dsp: r.dsp, chauffeur: r.chauffeur, origine: r.origine, heure: p.heure, par: S.user.identifiant, enAttente: true }); return; }
+    var g = y.vagues.filter(function (x) { return x.vague === p.vague; })[0]; if (!g) return;
+    if (!r) r = { route: p.route, dsp: (p.dsp || '').toUpperCase(), chauffeur: p.chauffeur || '', etat: 'ATTENDUE', heure: '', retard: 0, origine: 'ajoutée' };
+    else if (!r.origine && de !== p.vague) r.origine = de;
+    else if (r.origine === p.vague) r.origine = '';
+    if (p.chauffeur) r.chauffeur = p.chauffeur;
+    r.enAttente = true;
+    g.routes.push(r);
+    g.routes.sort(function (a, b) { return String(a.route).localeCompare(String(b.route), 'fr', { numeric: true }); });
+    recalcVague(g);
+  }
+  // « A12 » tapé à la main → « CA_A12 » si les routes du jour ont toutes ce préfixe.
+  function completerRoute(code) {
+    code = String(code || '').trim().toUpperCase().replace(/\s+/g, '_');
+    if (!code || code.indexOf('_') >= 0 || !S.yard) return code;
+    var pref = {};
+    S.yard.vagues.forEach(function (g) { g.routes.forEach(function (r) { var m = r.route.match(/^([A-Z0-9]+_)/); if (m) pref[m[1]] = (pref[m[1]] || 0) + 1; }); });
+    var k = Object.keys(pref).sort(function (a, b) { return pref[b] - pref[a]; })[0];
+    return k ? k + code : code;
+  }
+  function trouverRouteYard(route) {
+    var t = null;
+    (S.yard ? S.yard.vagues : []).forEach(function (g) { g.routes.forEach(function (r) { if (r.route === route) t = { r: r, vague: g.vague }; }); });
+    (S.yard && S.yard.retirees || []).forEach(function (x) { if (!t && x.route === route) t = { r: x, vague: x.vague, retiree: true }; });
+    return t;
+  }
+  function badgeOrigine(r) { return r.origine ? (r.origine === 'ajoutée' ? '↪ ajoutée' : '↪ de ' + r.origine) : ''; }
   function chargerYard(silencieux) {
     return api('getYard', { date: S.date }, silencieux).then(function (y) {
       fileEnvoi().forEach(function (op) { if (op.etat !== 'erreur' && /^yard/.test(op.action)) appliquerYard(y, op); });
+      y.retirees = y.retirees || [];
       S.yard = y; return y;
     });
   }
@@ -2503,8 +2615,12 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
   function pillYard(g) { return '<span class="pill y-' + g.statut + '">' + YARD_LIB[g.statut] + '</span>'; }
   function routesManquantes(g) {
     return g.routes.filter(function (r) { return r.etat !== 'ARRIVEE'; }).map(function (r) {
-      return '<span class="' + (r.etat === 'ABSENTE' ? 'y-abs' : 'y-att') + '">' + esc(r.route) + (r.etat === 'ABSENTE' ? ' absente' : '') + '</span>';
+      return '<span class="' + (r.etat === 'ABSENTE' ? 'y-abs' : 'y-att') + '">' + esc(r.route) + (r.chauffeur ? ' · ' + esc(r.chauffeur) : '') + (r.etat === 'ABSENTE' ? ' · absente' : '') + '</span>';
     }).join(' ');
+  }
+  function routesChangees(g) {
+    var l = g.routes.filter(function (r) { return r.origine; });
+    return l.length ? '<div class="ymanq">' + l.map(function (r) { return '<span class="y-dep">' + esc(r.route) + (r.chauffeur ? ' · ' + esc(r.chauffeur) : '') + ' ' + esc(badgeOrigine(r)) + '</span>'; }).join(' ') + '</div>' : '';
   }
   function dessinerTableauYard() {
     var y = S.yard, el = $('ybody') || $('ytab'); if (!el || !y) return;
@@ -2515,8 +2631,11 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
         return '<div class="card yvague" onclick="App.go(\'yardVague\',{vague:\'' + jsq(g.vague) + '\'})"><div class="row"><b class="grow">' + esc(g.vague) + '</b>' + pillYard(g) + '</div>' +
           '<div class="muted">Waiting ' + esc(g.waiting || '?') + ' · Loading ' + esc(g.loading || '?') + (g.go ? ' · <b style="color:var(--ok)">GO ' + esc(g.go.heure) + '</b>' : g.complete ? ' · validée ' + esc(g.complete.heure) : '') + '</div>' +
           '<div class="ycompte"><b>' + g.arrivees + ' / ' + g.attendues + '</b> en Waiting' + (g.absentes ? ' · <b style="color:var(--bad)">' + g.absentes + ' absente' + (g.absentes > 1 ? 's' : '') + '</b>' : '') + '</div>' +
-          (g.arrivees < g.attendues && g.statut !== 'A_VENIR' ? '<div class="ymanq">' + routesManquantes(g) + '</div>' : '') + '</div>';
+          (g.arrivees < g.attendues && g.statut !== 'A_VENIR' ? '<div class="ymanq">' + routesManquantes(g) + '</div>' : '') + routesChangees(g) + '</div>';
       }).join('') : '<div class="card"><b>Aucune route pour le ' + frDate(S.date) + '.</b><br><span class="muted">Importez d\'abord le plan de vagues.</span></div>') +
+      (y.retirees.length ? '<h2>Routes retirées par le Yard (' + y.retirees.length + ')</h2><div class="list">' + y.retirees.map(function (x) {
+        return '<div class="item"><span class="grow"><b>' + esc(x.route) + '</b>' + (x.chauffeur ? ' · ' + esc(x.chauffeur) : '') + '<br><span class="muted">' + esc(x.dsp) + ' · retirée de ' + esc(x.vague) + (x.heure ? ' à ' + esc(x.heure) : '') + (x.par ? ' · ' + esc(x.par) : '') + '</span></span></div>';
+      }).join('') + '</div>' : '') +
       '<h2>Signalements (' + y.signalements.length + ')</h2><div class="list">' + (y.signalements.length ? y.signalements.slice().reverse().map(function (x) {
         return '<div class="item"><span class="grow"><b>' + esc(x.route || x.vague) + '</b> · ' + esc(x.categorie) + (x.commentaire ? ' : ' + esc(x.commentaire) : '') +
           '<br><span class="muted">' + esc(x.heure) + ' · ' + esc(x.vague) + ' · ' + esc(x.par) + (x.enAttente ? ' · ⏳ envoi en attente' : '') + '</span></span>' +
@@ -2545,18 +2664,24 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
     var g = vagueCourante(), el = $('yv'); if (!el) return;
     if (!g) { el.outerHTML = '<div id="yv" class="card">Vague introuvable.</div>'; return; }
     var modes = { ARRIVEE: 'Arrivée', ABSENTE: 'Absente', SIGNALER: 'Signaler' };
+    if (S.yard.peutGo) modes.MODIFIER = 'Modifier'; else if (S.yardMode === 'MODIFIER') S.yardMode = 'ARRIVEE';
+    var retireesV = S.yard.retirees.filter(function (x) { return x.vague === g.vague; });
     var sig = S.yard.signalements.filter(function (x) { return x.vague === g.vague; });
-    var html = '<div id="yv"><div class="card"><div class="row"><div class="grow"><div class="compteur" style="margin:0"><b>' + g.arrivees + ' / ' + g.attendues + '</b><span class="muted">en Waiting</span></div>' +
+    var html = '<div id="yv" style="padding-bottom:70px"><div class="card"><div class="row"><div class="grow"><div class="compteur" style="margin:0"><b>' + g.arrivees + ' / ' + g.attendues + '</b><span class="muted">en Waiting</span></div>' +
       '<span class="muted">Waiting ' + esc(g.waiting || '?') + ' · Loading ' + esc(g.loading || '?') + '</span></div>' + pillYard(g) + '</div>' +
       (g.arrivees < g.attendues ? '<div class="ymanq" style="margin-top:8px">Manquantes : ' + routesManquantes(g) + '</div>' : '<div style="margin-top:8px;color:var(--ok);font-weight:700">Toutes les routes sont en Waiting ✔</div>') + '</div>' +
       '<div class="tabs ymodes">' + Object.keys(modes).map(function (m) { return '<button class="' + (S.yardMode === m ? 'on' : '') + '" onclick="App.yardMode(\'' + m + '\')">' + modes[m] + '</button>'; }).join('') + '</div>' +
-      '<p class="muted" style="margin:6px 0 10px">' + { ARRIVEE: 'Touchez une route quand elle arrive en Waiting (un 2e toucher annule).', ABSENTE: 'Touchez une route qui ne s\'est pas présentée (DA manquant).', SIGNALER: 'Touchez une route pour la signaler, ou « Signaler sur la vague ».' }[S.yardMode] + '</p>' +
+      '<p class="muted" style="margin:6px 0 10px">' + { ARRIVEE: 'Touchez une route quand elle arrive en Waiting (un 2e toucher annule).', ABSENTE: 'Touchez une route qui ne s\'est pas présentée (DA manquant).', SIGNALER: 'Touchez une route pour la signaler, ou « Signaler sur la vague ».', MODIFIER: 'Touchez une route pour la changer de vague ou la retirer, ou « + Route » pour en ajouter une.' }[S.yardMode] + '</p>' +
       '<div class="ytuiles">' + g.routes.map(function (r) {
         var n = sig.filter(function (x) { return x.route === r.route; }).length;
-        return '<button class="ytuile y-' + r.etat + '" onclick="App.yardTuile(\'' + jsq(r.route) + '\')"><b>' + esc(r.route.replace(/^[A-Z]+_/, '')) + '</b><span>' + esc(r.dsp) + '</span>' +
-          '<span>' + (r.etat === 'ARRIVEE' ? esc(r.heure) + (r.retard >= 5 ? ' <i>+' + r.retard + '</i>' : '') : r.etat === 'ABSENTE' ? 'absente' : '—') + (r.enAttente ? ' ⏳' : '') + '</span>' + (n ? '<em>⚠ ' + n + '</em>' : '') + '</button>';
+        return '<button class="ytuile y-' + r.etat + (r.origine ? ' ydep' : '') + '" onclick="App.yardTuile(\'' + jsq(r.route) + '\')"><b>' + esc(r.route.replace(/^[A-Z0-9]+_/, '')) + '</b>' +
+          '<span class="ynom">' + esc(r.chauffeur || '—') + '</span><span>' + esc(r.dsp) + '</span>' +
+          '<span>' + (r.etat === 'ARRIVEE' ? esc(r.heure) + (r.retard >= 5 ? ' <i>+' + r.retard + '</i>' : '') : r.etat === 'ABSENTE' ? 'absente' : '—') + (r.enAttente ? ' ⏳' : '') + '</span>' +
+          (r.apresGo ? '<span class="yapres">après GO</span>' : '') + (r.origine ? '<span class="yorig">' + esc(badgeOrigine(r)) + '</span>' : '') + (n ? '<em>⚠ ' + n + '</em>' : '') + '</button>';
       }).join('') + '</div>' +
       (S.yardMode === 'SIGNALER' ? '<button class="btn ghost" style="margin-top:10px" onclick="App.yardSignalForm(\'\')">Signaler sur la vague</button>' : '') +
+      (S.yardMode === 'MODIFIER' ? '<button class="btn ghost" style="margin-top:10px" onclick="App.yardAjoutForm()">+ Route</button>' +
+        (retireesV.length ? '<div class="ymanq" style="margin-top:8px">Retirées : ' + retireesV.map(function (x) { return '<span class="y-abs">' + esc(x.route) + ' <a href="#" onclick="App.yardRemettre(\'' + jsq(x.route) + '\');return false">remettre</a></span>'; }).join(' ') + '</div>' : '') : '') +
       '<div id="ysig"></div>' +
       (sig.length ? '<h2 style="margin-top:14px">Signalements de la vague</h2><div class="list">' + sig.map(function (x) {
         return '<div class="item"><span class="grow"><b>' + esc(x.route || 'Vague') + '</b> · ' + esc(x.categorie) + (x.commentaire ? ' : ' + esc(x.commentaire) : '') + '<br><span class="muted">' + esc(x.heure) + ' · ' + esc(x.par) + '</span></span></div>';
@@ -2583,8 +2708,9 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
         var rg = g.go && minutesH(g.loading) !== null ? Math.max(0, minutesH(g.go.heure) - minutesH(g.loading)) : '';
         return [g.vague, g.waiting, g.loading, g.attendues, g.arrivees, g.absentes, g.restantes, g.complete ? g.complete.heure : '', g.go ? g.go.heure : '', rg, g.go ? g.go.par : '', g.complete ? g.complete.motif : ''];
       }));
-      var rts = [['Vague', 'Route', 'DSP', 'DA', 'Waiting prévu', 'Arrivée réelle', 'Retard (min)', 'État', 'Pointé par']];
-      y.vagues.forEach(function (g) { g.routes.forEach(function (r) { rts.push([g.vague, r.route, r.dsp, r.chauffeur, g.waiting, r.heure, r.retard || '', r.etat === 'ARRIVEE' ? 'En Waiting' : r.etat === 'ABSENTE' ? 'Absente (DA manquant)' : 'Non pointée', r.par]); }); });
+      var rts = [['Vague', 'Route', 'DSP', 'DA', 'Waiting prévu', 'Arrivée réelle', 'Retard (min)', 'État', 'Pointé par', 'Changement de vague']];
+      y.vagues.forEach(function (g) { g.routes.forEach(function (r) { rts.push([g.vague, r.route, r.dsp, r.chauffeur, g.waiting, r.heure, r.retard || '', (r.etat === 'ARRIVEE' ? 'En Waiting' : r.etat === 'ABSENTE' ? 'Absente (DA manquant)' : 'Non pointée') + (r.apresGo ? ' (après GO)' : ''), r.par, badgeOrigine(r).replace('↪ ', '')]); }); });
+      (y.retirees || []).forEach(function (x) { rts.push([x.vague, x.route, x.dsp, x.chauffeur, '', '', '', 'Retirée par le Yard', x.par, '']); });
       var sig = [['Heure', 'Vague', 'Route', 'Signalement', 'Commentaire', 'Par']].concat(y.signalements.map(function (x) { return [x.heure, x.vague, x.route, x.categorie, x.commentaire, x.par]; }));
       [['Vagues', vag], ['Routes', rts], ['Signalements', sig]].forEach(function (f) {
         var ws = X.utils.aoa_to_sheet(f[1]); ws['!cols'] = f[1][0].map(function (h) { return { wch: Math.max(10, h.length + 2) }; });
@@ -3034,10 +3160,67 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
       var g = vagueCourante(); if (!g) return;
       var r = g.routes.filter(function (x) { return x.route === route; })[0]; if (!r) return;
       if (S.yardMode === 'SIGNALER') return App.yardSignalForm(route);
+      if (S.yardMode === 'MODIFIER') return App.yardModifForm(route);
       var etat = S.yardMode === 'ABSENTE' ? (r.etat === 'ABSENTE' ? 'ATTENDUE' : 'ABSENTE') : (r.etat === 'ARRIVEE' ? 'ATTENDUE' : 'ARRIVEE');
       envoyerYard('yardPointer', { route: route, etat: etat }, 'Yard ' + route + ' : ' + { ARRIVEE: 'en Waiting', ABSENTE: 'absente', ATTENDUE: 'pointage retiré' }[etat]);
       bip(etat === 'ATTENDUE' ? 'doublon' : 'ok');
       dessinerVague();
+    },
+    // Changer une route de vague, la retirer, en ajouter une (DSP qui change au dernier moment, DA dans la mauvaise vague).
+    yardModifForm: function (route) {
+      var g = vagueCourante(), t = trouverRouteYard(route); if (!g || !t) return;
+      S.yardForm = { route: route };
+      $('ysig').innerHTML = '<div class="card" style="margin-top:12px"><b>' + esc(route) + '</b>' + (t.r.chauffeur ? ' · ' + esc(t.r.chauffeur) : '') + ' · ' + esc(t.r.dsp) +
+        '<label>Changer de vague</label><select id="yvdest">' + S.yard.vagues.filter(function (x) { return x.vague !== g.vague; }).map(function (x) { return '<option>' + esc(x.vague) + '</option>'; }).join('') + '</select>' +
+        '<div class="grid2" style="margin-top:10px"><button class="btn" onclick="App.yardDeplacer()">Déplacer</button><button class="btn ghost" onclick="App.yardRetirer()">Retirer de la vague</button></div>' +
+        '<div style="height:8px"></div><button class="btn small ghost" onclick="App.yardMode(S.yardMode)">Annuler</button></div>';
+      $('ysig').scrollIntoView({ block: 'center' });
+    },
+    yardDeplacer: function () {
+      var f = S.yardForm, v = $('yvdest') && $('yvdest').value; if (!f || !v) return;
+      envoyerYard('yardRoute', { op: 'PLACER', route: f.route, vague: v }, f.route + ' → ' + v);
+      flash('✔ ' + f.route + ' passée en ' + v, 'ok'); bip('ok');
+      S.yardForm = null; dessinerVague();
+    },
+    yardRetirer: function () {
+      var f = S.yardForm; if (!f) return;
+      if (!confirm('Retirer ' + f.route + ' de la vague ?')) return;
+      envoyerYard('yardRoute', { op: 'RETIRER', route: f.route }, f.route + ' retirée');
+      flash(f.route + ' retirée de la vague', 'ok'); bip('ok');
+      S.yardForm = null; dessinerVague();
+    },
+    yardRemettre: function (route) {
+      var g = vagueCourante(); if (!g) return;
+      envoyerYard('yardRoute', { op: 'PLACER', route: route, vague: g.vague }, route + ' remise en ' + g.vague);
+      flash('✔ ' + route + ' remise dans la vague', 'ok'); dessinerVague();
+    },
+    yardAjoutForm: function () {
+      var g = vagueCourante(); if (!g) return;
+      S.yardForm = { ajout: true };
+      $('ysig').innerHTML = '<div class="card" style="margin-top:12px"><b>Ajouter une route à ' + esc(g.vague) + '</b>' +
+        '<p class="muted">Route du plan (elle change de vague) ou nouvelle route.</p>' +
+        '<label>Route</label><input id="yaRoute" placeholder="ex. A12 ou CA_A12" autocomplete="off" oninput="App.yardAjoutInfo()">' +
+        '<div id="yaInfo" class="muted" style="margin-top:4px"></div>' +
+        '<label>DSP</label><input id="yaDsp" placeholder="ex. TEND" autocomplete="off">' +
+        '<label>Nom du DA (facultatif)</label><input id="yaDa" autocomplete="off">' +
+        '<div class="grid2" style="margin-top:10px"><button class="btn ok" onclick="App.yardAjouter()">Ajouter</button><button class="btn ghost" onclick="App.yardMode(S.yardMode)">Annuler</button></div></div>';
+      $('ysig').scrollIntoView({ block: 'center' }); $('yaRoute').focus();
+    },
+    yardAjoutInfo: function () {
+      var code = completerRoute($('yaRoute').value), t = trouverRouteYard(code), g = vagueCourante();
+      $('yaInfo').innerHTML = !code ? '' : !t ? esc(code) + ' : nouvelle route (DSP obligatoire)' : t.vague === g.vague && !t.retiree ? esc(code) + ' est déjà dans cette vague'
+        : esc(code) + ' (' + esc(t.r.dsp) + (t.r.chauffeur ? ', ' + esc(t.r.chauffeur) : '') + ') sera déplacée depuis ' + esc(t.vague) + (t.retiree ? ' (retirée)' : '');
+      if (t) { $('yaDsp').value = t.r.dsp || ''; if (!$('yaDa').value) $('yaDa').placeholder = t.r.chauffeur || ''; }
+    },
+    yardAjouter: function () {
+      var g = vagueCourante(); if (!g) return;
+      var code = completerRoute($('yaRoute').value), t = trouverRouteYard(code), dsp = $('yaDsp').value.trim().toUpperCase(), da = $('yaDa').value.trim();
+      if (!code) return flash('Indiquez la route', 'warn');
+      if (t && t.vague === g.vague && !t.retiree) return flash(code + ' est déjà dans cette vague', 'warn');
+      if (!t && !dsp) return flash('DSP obligatoire pour une nouvelle route', 'warn');
+      envoyerYard('yardRoute', { op: 'PLACER', route: code, vague: g.vague, dsp: dsp, chauffeur: da }, code + (t ? ' → ' : ' ajoutée en ') + g.vague);
+      flash('✔ ' + code + ' ajoutée à ' + g.vague, 'ok'); bip('ok');
+      S.yardForm = null; dessinerVague();
     },
     yardSignalForm: function (route) {
       var g = vagueCourante(); if (!g) return;
