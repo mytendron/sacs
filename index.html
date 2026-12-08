@@ -246,13 +246,21 @@ function equipementInitial(nom, i, id, now) {
 function migrerEquipements(store) {
   store.update('Equipements', function (e) { return !String(e.type || '').trim(); }, function (e) {
     var c = CONSOMMABLES[String(e.nom || '').trim().toLowerCase()];
-    if (c) { e.type = c.type; e.unite = c.unite; e.seuil_orange = c.seuil_orange; e.seuil_rouge = c.seuil_rouge; }
+    if (/^SAC_/.test(String(e.id || ''))) e.type = 'sac';
+    else if (c) { e.type = c.type; e.unite = c.unite; e.seuil_orange = c.seuil_orange; e.seuil_rouge = c.seuil_rouge; }
     else e.type = 'materiel';
     return e;
   });
+  // Inventaire mensuel des sacs : une ligne par couleur (ajoutée une seule fois ; un responsable peut la retirer).
+  if (!store.read('Equipements').some(function (e) { return String(e.type || '').trim() === 'sac' || /^SAC_/.test(String(e.id || '')); })) {
+    store.append('Equipements', COULEURS.map(function (c, i) {
+      return { id: 'SAC_' + c.toUpperCase(), nom: NOMS_SACS[c], ordre: 101 + i, actif: 'TRUE', cree_le: new Date().toISOString(), type: 'sac', unite: '', seuil_orange: '', seuil_rouge: '' };
+    }));
+  }
 }
 
 var COULEURS = ['bleu', 'jaune', 'orange', 'noir', 'vert'];
+var NOMS_SACS = { bleu: 'Sacs bleus', jaune: 'Sacs jaunes', orange: 'Sacs orange', noir: 'Sacs noirs', vert: 'Sacs verts' };
 // Code couleur à la fin du texte des QR (ex. EU_CA-CD-7678_ORG). Plus fiable que la pastille, qui peut se décolorer.
 var CODES_COULEUR = { NVY: 'bleu', BLU: 'bleu', ORG: 'orange', BLK: 'noir', YLO: 'jaune', YEL: 'jaune', GRN: 'vert' };
 function couleurDuQr(txt) {
@@ -790,7 +798,8 @@ function createCore(store, opts) {
   function lireEquipements() {
     return store.read('Equipements').map(function (e) {
       var conso = s(e.type) === 'consommable';
-      return { id: s(e.id), nom: s(e.nom), ordre: n(e.ordre), actif: isTrue(e.actif), consommable: conso,
+      return { id: s(e.id), nom: s(e.nom), ordre: n(e.ordre), actif: isTrue(e.actif), consommable: conso, sac: s(e.type) === 'sac',
+        couleur: s(e.type) === 'sac' ? s(e.id).replace(/^SAC_/, '').toLowerCase() : '',
         unite: s(e.unite), seuil_orange: conso ? n(e.seuil_orange) : 0, seuil_rouge: conso ? n(e.seuil_rouge) : 0 };
     });
   }
@@ -816,6 +825,17 @@ function createCore(store, opts) {
     }).filter(function (a) { return a.niveau; });
   }
 
+  // Sacs avec QR connus de l'app, par couleur (hors retirés), dont ceux encore sur la route.
+  function sacsApp() {
+    var o = {};
+    store.read('Sacs').forEach(function (b) {
+      var z = s(b.zone) || 'DISPONIBLE', c = s(b.couleur);
+      if (!c || z === 'RETIRE') return;
+      o[c] = o[c] || { total: 0, en_route: 0 };
+      o[c].total++; if (z === 'EN_ROUTE') o[c].en_route++;
+    });
+    return o;
+  }
   function getMateriel(req) {
     var me = auth(req);
     var mois = checkMois(req.mois);
@@ -835,19 +855,92 @@ function createCore(store, opts) {
     }
     return { mois: mois, equipements: equipements, inventaire: lignesDe(mois), moisPrecedent: prec,
       precedent: prec ? lignesDe(prec) : {}, moisDisponibles: Object.keys(moisDispo).sort().reverse(),
-      alertes: alertesConsommables(), me: me };
+      alertes: alertesConsommables(), sacsApp: sacsApp(), cloture: lireParam('inventaire_cloture_' + mois, null), me: me };
+  }
+  // ------------------------------------------------------- clôture de l'inventaire mensuel des matériels
+  var MOIS_FR = ['janvier', 'février', 'mars', 'avril', 'mai', 'juin', 'juillet', 'août', 'septembre', 'octobre', 'novembre', 'décembre'];
+  function moisLib(m) { return MOIS_FR[Number(m.slice(5, 7)) - 1] + ' ' + m.slice(0, 4); }
+  function fmtM(v) { return (v / 1e6).toFixed(3).replace('.', ',') + ' M'; }
+  function resumeInventaire(mois) {
+    var eqs = lireEquipements().sort(function (a, b) { return a.ordre - b.ordre || a.nom.localeCompare(b.nom); });
+    var inv = store.read('InventairesMateriel'), cur = {}, prec = {}, moisPrec = '';
+    inv.forEach(function (l) { var m = s(l.mois); if (m < mois && m > moisPrec) moisPrec = m; });
+    inv.forEach(function (l) { if (s(l.mois) === mois) cur[s(l.equipement_id)] = l; else if (moisPrec && s(l.mois) === moisPrec) prec[s(l.equipement_id)] = l; });
+    var lignes = [], manquants = [], tot = { en_stock: 0, hors_service: 0, en_reparation: 0, total: 0 }, totSacs = { en_stock: 0, hors_service: 0, total: 0 }, app = sacsApp();
+    eqs.forEach(function (e) {
+      var l = cur[e.id];
+      if (!l) { if (e.actif) manquants.push(e.nom); return; }
+      var o = { nom: e.nom, consommable: e.consommable, sac: e.sac, app: e.sac ? (app[e.couleur] || { total: 0, en_route: 0 }) : null, en_stock: n(l.en_stock), hors_service: n(l.hors_service), en_reparation: n(l.en_reparation),
+        total: n(l.total), commentaire: s(l.commentaire), ecart: prec[e.id] ? n(l.total) - n(prec[e.id].total) : null, alerte: niveauAlerte(e, n(l.en_stock)) };
+      if (e.sac) ['en_stock', 'hors_service', 'total'].forEach(function (k) { totSacs[k] += o[k]; });
+      else if (!e.consommable) ['en_stock', 'hors_service', 'en_reparation', 'total'].forEach(function (k) { tot[k] += o[k]; });
+      lignes.push(o);
+    });
+    return { mois: mois, libelle: moisLib(mois), moisPrecedent: moisPrec, lignes: lignes, manquants: manquants, totaux: tot, totauxSacs: totSacs };
+  }
+  function messageInventaire(r, me, urlPdf, correction) {
+    function ec(x) { return x.ecart ? ' · ' + (x.ecart > 0 ? '+' : '') + x.ecart + ' vs ' + MOIS_FR[Number(r.moisPrecedent.slice(5, 7)) - 1] : ''; }
+    var sacs = r.lignes.filter(function (x) { return x.sac; });
+    var l = [':clipboard: *Inventaire ' + (sacs.length ? 'matériels et sacs ' : 'matériels ') + r.libelle + (correction ? ' (corrigé)' : '') + '* · clôturé par ' + me.nom,
+      'Total : *' + r.totaux.total + '* · ' + r.totaux.en_stock + ' en stock · ' + r.totaux.hors_service + ' hors service · ' + r.totaux.en_reparation + ' en réparation'];
+    r.lignes.forEach(function (x) {
+      if (x.sac) return;
+      if (x.consommable) l.push('• ' + x.nom + ' : ' + fmtM(x.en_stock) + (x.alerte === 'rouge' ? ' :red_circle: commande urgente' : x.alerte === 'orange' ? ' :large_orange_circle: à commander' : ''));
+      else l.push('• ' + x.nom + ' : ' + x.total + (x.hors_service || x.en_reparation ? ' (' + x.en_stock + ' en stock' + (x.hors_service ? ', ' + x.hors_service + ' HS' : '') + (x.en_reparation ? ', ' + x.en_reparation + ' en réparation' : '') + ')' : '') +
+        (x.ecart ? ' · ' + (x.ecart > 0 ? '+' : '') + x.ecart + ' vs ' + MOIS_FR[Number(r.moisPrecedent.slice(5, 7)) - 1] : '') + (x.commentaire ? ' · _' + x.commentaire + '_' : ''));
+    });
+    if (sacs.length) {
+      var ts = r.totauxSacs;
+      l.push('*Sacs* : *' + ts.total + '* · ' + ts.en_stock + ' au dépôt · ' + ts.hors_service + ' abîmés');
+      sacs.forEach(function (x) {
+        l.push('• ' + x.nom + ' : ' + x.total + (x.hors_service ? ' (' + x.hors_service + (x.hors_service > 1 ? ' abîmés)' : ' abîmé)') : '') + ec(x) + (x.commentaire ? ' · _' + x.commentaire + '_' : ''));
+      });
+    }
+    if (urlPdf) l.push(':page_facing_up: <' + urlPdf + '|Rapport PDF ' + r.libelle + '>');
+    return l.join('\n');
+  }
+  function cloturerInventaireMateriel(req) {
+    var me = auth(req, 'manager'), mois = checkMois(req.mois);
+    var r = resumeInventaire(mois);
+    if (!r.lignes.length) throw err('Aucun inventaire saisi pour ' + r.libelle + '.');
+    if (r.manquants.length) throw err('Inventaire incomplet : ' + r.manquants.join(', ') + '. Saisissez-les (0 si aucun), enregistrez, puis clôturez.');
+    var avant = lireParam('inventaire_cloture_' + mois, null);
+    ecrireParam('inventaire_cloture_' + mois, { par: me.identifiant, nom: me.nom, le: nowIso() }, me);
+    trace(me, avant ? 'Inventaire matériels re-clôturé' : 'Inventaire matériels clôturé', '', '', { mois: mois, total: r.totaux.total, sacs: r.totauxSacs.total });
+    var pdf = '', slack = false;
+    if (opts.rapportInventaire) { try { pdf = opts.rapportInventaire(r) || ''; } catch (e) { pdf = ''; } }
+    if (opts.slack) { try { slack = !!opts.slack.envoyer(messageInventaire(r, me, pdf, !!avant), 'NIGHT'); } catch (e) { slack = false; } }
+    if (slack || pdf) ecrireParam('inventaire_cloture_' + mois, { par: me.identifiant, nom: me.nom, le: nowIso(), slack: slack, pdf: pdf }, me);
+    return { ok: true, pdf: pdf, slack: slack, cloture: lireParam('inventaire_cloture_' + mois, null) };
+  }
+  // Rappel du soir (déclencheur quotidien vers 21 h, heure de Paris) : dernier jour du mois, puis relance le 2 si le mois n'est pas clôturé.
+  function rappelInventaire(dateParis) {
+    var d = s(dateParis), y = Number(d.slice(0, 4)), m = Number(d.slice(5, 7)), j = Number(d.slice(8, 10));
+    var dernier = new Date(Date.UTC(y, m, 0)).getUTCDate(), mois = d.slice(0, 7);
+    if (j === dernier) {
+      if (lireParam('inventaire_cloture_' + mois, null)) return '';
+      return ':bell: *Rappel : inventaire mensuel des matériels et des sacs de ' + moisLib(mois) + '* à faire ce soir.\n' +
+        'App MyTendron Logistique → *Matériels · inventaire mensuel* → saisir chaque équipement et les sacs par couleur → *Enregistrer* → *Clôturer l\'inventaire*. Le rapport arrivera ici.';
+    }
+    if (j === 2) {
+      var pm = new Date(Date.UTC(y, m - 2, 1)), mp = pm.getUTCFullYear() + '-' + ('0' + (pm.getUTCMonth() + 1)).slice(-2);
+      if (lireParam('inventaire_cloture_' + mp, null)) return '';
+      return ':warning: *Inventaire matériels et sacs de ' + moisLib(mp) + ' pas encore clôturé.* Merci de le terminer ce soir (Matériels · inventaire mensuel → ' + moisLib(mp) + ').';
+    }
+    return '';
   }
   function saveInventaireMateriel(req) {
     var me = auth(req, 'manager');
     var mois = checkMois(req.mois);
-    var noms = {}, conso = {};
-    lireEquipements().forEach(function (e) { noms[e.id] = e.nom; conso[e.id] = e.consommable; });
+    var noms = {}, conso = {}, sac = {};
+    lireEquipements().forEach(function (e) { noms[e.id] = e.nom; conso[e.id] = e.consommable; sac[e.id] = e.sac; });
     var lignes = (req.lignes || []).filter(function (l) { return noms[s(l.equipement_id)] !== undefined; });
     var parId = {};
     lignes.forEach(function (l) {
       var a = Math.max(0, Math.round(n(l.en_stock))), b = Math.max(0, Math.round(n(l.hors_service))),
           c = Math.max(0, Math.round(n(l.en_reparation)));
       if (conso[s(l.equipement_id)]) { b = 0; c = 0; }
+      if (sac[s(l.equipement_id)]) c = 0;
       parId[s(l.equipement_id)] = { mois: mois, equipement_id: s(l.equipement_id), equipement: noms[s(l.equipement_id)],
         en_stock: a, hors_service: b, en_reparation: c, total: a + b + c, commentaire: s(l.commentaire),
         par: me.identifiant, saisi_le: nowIso() };
@@ -1162,23 +1255,26 @@ function createCore(store, opts) {
 
   // ------------------------------------------------------- Slack (phase 4)
   // Deux canaux Slack : le principal (clôture, alertes) et « AM » (Yard) ; sans lien AM, le Yard écrit dans le principal.
-  function canalSlack(req) { return s(req.canal) === 'AM' ? 'AM' : ''; }
+  // Trois canaux : principal (clôture, alertes), « AM » (Yard), « NIGHT » (inventaire mensuel des matériels).
+  var NOMS_CANAUX = { AM: 'salon AM, Yard', NIGHT: 'salon Night Shift, inventaire' };
+  function canalSlack(req) { var c = s(req.canal); return c === 'AM' || c === 'NIGHT' ? c : ''; }
   function getSlack(req) {
     auth(req, 'admin');
-    return { configure: !!(opts.slack && opts.slack.get()), configureAm: !!(opts.slack && opts.slack.get('AM')) };
+    return { configure: !!(opts.slack && opts.slack.get()), configureAm: !!(opts.slack && opts.slack.get('AM')),
+      configureNight: !!(opts.slack && opts.slack.get('NIGHT')) };
   }
   function setSlack(req) {
     var me = auth(req, 'admin'), url = s(req.url), canal = canalSlack(req);
     if (url && !/^https:\/\/hooks\.slack\.com\/services\/[A-Za-z0-9\/_-]+$/.test(url)) throw err('Lien Slack invalide : il doit commencer par https://hooks.slack.com/services/');
     if (!opts.slack) throw err('Slack disponible seulement sur le serveur Google.');
     opts.slack.set(url, canal);
-    trace(me, (url ? 'Slack configuré' : 'Slack désactivé') + (canal ? ' (salon AM)' : ''), '', '', '');
+    trace(me, (url ? 'Slack configuré' : 'Slack désactivé') + (canal ? ' (' + NOMS_CANAUX[canal] + ')' : ''), '', '', '');
     return { configure: !!url };
   }
   function testSlack(req) {
     var me = auth(req, 'admin'), canal = canalSlack(req);
-    if (!opts.slack || !opts.slack.get(canal)) throw err('Aucun lien Slack configuré' + (canal ? ' pour le salon AM.' : '.'));
-    var ok = opts.slack.envoyer('✅ Test de l\'app Sacs My Tendron' + (canal ? ' (salon AM, Yard)' : '') + ', envoyé par ' + me.nom + '.', canal);
+    if (!opts.slack || !opts.slack.get(canal)) throw err('Aucun lien Slack configuré' + (canal ? ' pour le ' + NOMS_CANAUX[canal].split(',')[0] + '.' : '.'));
+    var ok = opts.slack.envoyer('✅ Test de l\'app Sacs My Tendron' + (canal ? ' (' + NOMS_CANAUX[canal] + ')' : '') + ', envoyé par ' + me.nom + '.', canal);
     if (!ok) throw err('Slack a refusé le message : vérifiez le lien.');
     return { ok: true };
   }
@@ -1465,12 +1561,12 @@ function createCore(store, opts) {
     annulerMouvement: annulerMouvement, corrigerComptage: corrigerComptage, setRetourFini: setRetourFini, deconnecterPartout: deconnecterPartout, debloquer: debloquer, listUsers: listUsers, saveUser: saveUser,
     getJournal: getJournal, getSlack: getSlack, setSlack: setSlack, testSlack: testSlack, cloturer: cloturer, getRapport: getRapport, getStats: getStats, getRefacturation: getRefacturation,
     validerFacturation: validerFacturation, mouvementStock: mouvementStock, importerSacs: importerSacs, getStock: getStock, listQr: listQr,
-    marquerQrRemplace: marquerQrRemplace, saveInventaire: saveInventaire, getMateriel: getMateriel, saveInventaireMateriel: saveInventaireMateriel, saveEquipement: saveEquipement,
+    marquerQrRemplace: marquerQrRemplace, saveInventaire: saveInventaire, getMateriel: getMateriel, saveInventaireMateriel: saveInventaireMateriel, saveEquipement: saveEquipement, cloturerInventaireMateriel: cloturerInventaireMateriel,
     getYard: getYard, yardPointer: yardPointer, yardSignaler: yardSignaler, yardVague: yardVague, yardRoute: yardRoute, yardRecapSlack: yardRecapSlack, annulerYard: annulerYard, setYardCategories: setYardCategories
   };
   var ecritures = { changePin: 1, importPlan: 1, saveRoute: 1, deleteRoute: 1, setBagsSupp: 1,
     saveMouvements: 1, annulerMouvement: 1, corrigerComptage: 1, setRetourFini: 1, deconnecterPartout: 1, mouvementStock: 1, importerSacs: 1,
-    marquerQrRemplace: 1, saveInventaire: 1, setSlack: 1, cloturer: 1, validerFacturation: 1, saveUser: 1, saveInventaireMateriel: 1, saveEquipement: 1,
+    marquerQrRemplace: 1, saveInventaire: 1, setSlack: 1, cloturer: 1, validerFacturation: 1, saveUser: 1, saveInventaireMateriel: 1, saveEquipement: 1, cloturerInventaireMateriel: 1,
     yardPointer: 1, yardSignaler: 1, yardVague: 1, yardRoute: 1, yardRecapSlack: 1, annulerYard: 1, setYardCategories: 1 };
 
   return {
@@ -1492,7 +1588,8 @@ function createCore(store, opts) {
     },
     computeDay: computeDay,
     // Pour les tâches automatiques (déclencheurs), sans connexion utilisateur.
-    cloturerInterne: function (date) { return cloturerInterne(date); }
+    cloturerInterne: function (date) { return cloturerInterne(date); },
+    rappelInventaire: function (date) { return rappelInventaire(date); }
   };
 }
 
@@ -1567,7 +1664,7 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
 <script>
 (function () {
   'use strict';
-  var VERSION = '2.3.0';
+  var VERSION = '2.4.0';
   var COUL = COULEURS.slice();
   var ZONES_LIB = { EN_ROUTE: 'En route', STAGING: 'Staging (rolls)', DISPONIBLE: 'À disposition', NEUF: 'Neufs emballés', RETIRE: 'Retirés (abîmés)' };
   var STATUT_LIB = { A_PREPARER: 'À préparer', EN_ROUTE: 'En route', COMPLET: 'Complet', ECART: 'Écart', RETOUR_EN_COURS: 'Retour en cours' };
@@ -2370,6 +2467,16 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
   };
 
   // Valeur d'un champ d'inventaire : accepte virgule ou point ; en millions sauf si on tape le nombre complet (≥ 1000).
+  // Lignes d'inventaire saisies à l'écran (équipements laissés vides ignorés).
+  function lignesMat() {
+    var lignes = {};
+    document.querySelectorAll('[data-eq]').forEach(function (c) {
+      var id = c.getAttribute('data-eq'); lignes[id] = lignes[id] || { equipement_id: id, vide: true };
+      if (c.value !== '') lignes[id].vide = false;
+      lignes[id][c.getAttribute('data-k')] = c.value === '' ? '' : valeurChamp(c);
+    });
+    return Object.keys(lignes).map(function (k) { return lignes[k]; }).filter(function (x) { return !x.vide; });
+  }
   function valeurChamp(c) {
     var t = String(c.value).replace(/\s/g, '').replace(',', '.');
     var x = Number(t);
@@ -2398,16 +2505,21 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
       if (!$('mbody') || S.moisMat !== mois) return;
       S.mat = d;
       var edit = role('manager');
-      var actifs = d.equipements.filter(function (e) { return e.actif || d.inventaire[e.id]; });
+      var actifs = d.equipements.filter(function (e) { return (e.actif || d.inventaire[e.id]) && !e.sac; });
+      var sacsEq = d.equipements.filter(function (e) { return (e.actif || d.inventaire[e.id]) && e.sac; });
+      var app = d.sacsApp || {};
       var dejaSaisi = Object.keys(d.inventaire).length > 0;
       var cellNum = 'style="text-align:center;padding:10px 6px" type="number" min="0" inputmode="numeric"';
-      var LIB = { en_stock: 'En stock', hors_service: 'Hors service', en_reparation: 'En réparation' };
-      var html = '<p class="muted">' + (dejaSaisi ? 'Inventaire de ' + moisLib(mois) + ' déjà saisi : vous pouvez le corriger.' :
+      var LIB = { en_stock: 'En stock', hors_service: 'Hors service', en_reparation: 'En réparation' }, LIBS = { en_stock: 'Au dépôt', hors_service: 'Abîmés' };
+      var clo = d.cloture, cloLib = clo ? new Date(clo.le).toLocaleString('fr-FR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : '';
+      var html = (clo ? '<div class="card" style="border-left:5px solid var(--ok)"><b style="color:var(--ok)">✔ Inventaire de ' + moisLib(mois) + ' clôturé</b><br><span class="muted">Le ' + esc(cloLib) + ' par ' + esc(clo.nom || clo.par) +
+          (clo.slack ? ' · rapport envoyé dans Slack (salon Night Shift) avec le PDF.' : ' · Slack non configuré : aucun message envoyé.') + (clo.pdf ? ' <a href="' + esc(clo.pdf) + '" target="_blank" rel="noopener">Ouvrir le PDF</a>' : '') + (edit ? ' Une correction ? Modifiez, puis « Clôturer à nouveau » : un rapport corrigé est envoyé.' : '') + '</span></div>' : '') +
+        '<p class="muted">' + (dejaSaisi ? 'Inventaire de ' + moisLib(mois) + ' déjà saisi : vous pouvez le corriger.' :
           'Aucun inventaire saisi pour ' + moisLib(mois) + '.') + (d.moisPrecedent ? ' Écarts comparés à ' + moisLib(d.moisPrecedent) + '.' : '') + '</p>' +
-        '<div id="matTable">' + actifs.map(function (e) {
+        '<div id="matTable">' + (function () { function carte(e) {
           var v = d.inventaire[e.id] || {}, pr = d.precedent[e.id];
           function inp(k) {
-            return '<div><div class="muted" style="font-size:12px;text-align:center">' + LIB[k] + '</div>' +
+            return '<div><div class="muted" style="font-size:12px;text-align:center">' + (e.sac ? LIBS : LIB)[k] + '</div>' +
               (edit ? '<input ' + cellNum + ' data-eq="' + esc(e.id) + '" data-k="' + k + '" value="' + (v[k] != null ? v[k] : '') + '" oninput="App.matTotals()">'
                     : '<div style="text-align:center;font-size:18px;padding:8px">' + (v[k] != null ? v[k] : '–') + '</div>') + '</div>';
           }
@@ -2424,10 +2536,17 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
           }
           return '<div class="card" style="padding:12px"><div class="row" style="margin-bottom:6px"><b class="grow">' + esc(e.nom) + (e.actif ? '' : ' <span class="muted">(retiré)</span>') + '</b>' +
             '<span>Total <b id="tot-' + esc(e.id) + '" style="font-size:18px">' + (v.total != null ? v.total : '') + '</b></span>' + ecart + '</div>' +
-            '<div class="grid3">' + inp('en_stock') + inp('hors_service') + inp('en_reparation') + '</div></div>';
-        }).join('') + '</div>' +
+            (e.sac ? '<div class="grid2">' + inp('en_stock') + inp('hors_service') + '</div><div class="muted" style="font-size:12px;margin-top:4px">Dans l\'app : ' +
+              ((app[e.couleur] || {}).total || 0) + ' sacs avec QR' + ((app[e.couleur] || {}).en_route ? ', dont ' + app[e.couleur].en_route + ' encore sur la route' : '') + '</div>'
+              : '<div class="grid3">' + inp('en_stock') + inp('hors_service') + inp('en_reparation') + '</div>') + '</div>';
+        }
+        return actifs.map(carte).join('') + '</div>' +
         '<div class="card" style="background:#3a3a3a0d"><b>Total tous équipements</b> <span class="muted">(hors consommables)</span><table style="margin-top:6px"><tr><th class="num">En stock</th><th class="num">Hors service</th><th class="num">En réparation</th><th class="num">Total</th></tr>' +
-        '<tr><td class="num"><b id="tc-en_stock"></b></td><td class="num"><b id="tc-hors_service"></b></td><td class="num"><b id="tc-en_reparation"></b></td><td class="num"><b id="tc-total"></b></td></tr></table></div>';
+        '<tr><td class="num"><b id="tc-en_stock"></b></td><td class="num"><b id="tc-hors_service"></b></td><td class="num"><b id="tc-en_reparation"></b></td><td class="num"><b id="tc-total"></b></td></tr></table></div>' +
+        (sacsEq.length ? '<h2 style="margin:16px 4px 8px">Sacs (comptage par couleur)</h2>' + sacsEq.map(carte).join('') +
+          '<div class="card" style="background:#3a3a3a0d"><b>Total sacs</b><table style="margin-top:6px"><tr><th class="num">Au dépôt</th><th class="num">Abîmés</th><th class="num">Total</th></tr>' +
+          '<tr><td class="num"><b id="ts-en_stock"></b></td><td class="num"><b id="ts-hors_service"></b></td><td class="num"><b id="ts-total"></b></td></tr></table></div>' : '');
+      })();
       if (role('responsable')) {
         html += '<div class="card"><h2>Liste des équipements</h2><div class="row"><input id="newEq" class="grow" placeholder="Nouvel équipement (ex. Scanner Zebra)"><button class="btn small" onclick="App.addEquip()">Ajouter</button></div>' +
           '<div class="list" style="margin-top:10px">' + d.equipements.map(function (e) {
@@ -2439,7 +2558,8 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
       }).join('') + '<div style="height:6px"></div><button class="btn ghost" onclick="App.exportMat()">Exporter ce mois (Excel / CSV)</button></div>';
       $('mbody').outerHTML = '<div>' + html + '</div>';
       App.matTotals();
-      if (edit) setBar('<button class="btn ok" onclick="App.saveMat()">Enregistrer l\'inventaire de ' + moisLib(mois) + '</button>');
+      if (edit) setBar(dejaSaisi ? '<div class="grid2"><button class="btn ghost" onclick="App.saveMat()">Enregistrer</button><button class="btn ok" onclick="App.clotMat()">' + (clo ? 'Clôturer à nouveau' : 'Clôturer l\'inventaire') + '</button></div>'
+        : '<button class="btn ok" onclick="App.saveMat()">Enregistrer l\'inventaire de ' + moisLib(mois) + '</button>');
     }).catch(showError);
   };
 
@@ -2489,7 +2609,11 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
         '<h2 style="margin-top:18px">Slack · salon AM (Yard)</h2><p>' + (r.configureAm ? '<b style="color:var(--ok)">Connecté ✔</b> : GO Loading de chaque vague et récap Yard.' : 'Non configuré : les messages du Yard partent dans le canal principal.') + '</p>' +
         '<input id="slackAmUrl" placeholder="https://hooks.slack.com/services/…" autocomplete="off"><div style="height:8px"></div>' +
         '<div class="grid2"><button class="btn" onclick="App.setSlack(false,\'AM\')">Enregistrer</button><button class="btn ghost" onclick="App.testSlack(\'AM\')">Envoyer un test</button></div>' +
-        (r.configureAm ? '<div style="height:8px"></div><button class="btn small ghost" onclick="App.setSlack(true,\'AM\')">Désactiver le salon AM</button>' : '');
+        (r.configureAm ? '<div style="height:8px"></div><button class="btn small ghost" onclick="App.setSlack(true,\'AM\')">Désactiver le salon AM</button>' : '') +
+        '<h2 style="margin-top:18px">Slack · salon Night Shift (inventaire)</h2><p>' + (r.configureNight ? '<b style="color:var(--ok)">Connecté ✔</b> : rappel de fin de mois et rapport de l\'inventaire des matériels.' : 'Non configuré : le rappel et le rapport d\'inventaire partent dans le canal principal.') + '</p>' +
+        '<input id="slackNightUrl" placeholder="https://hooks.slack.com/services/…" autocomplete="off"><div style="height:8px"></div>' +
+        '<div class="grid2"><button class="btn" onclick="App.setSlack(false,\'NIGHT\')">Enregistrer</button><button class="btn ghost" onclick="App.testSlack(\'NIGHT\')">Envoyer un test</button></div>' +
+        (r.configureNight ? '<div style="height:8px"></div><button class="btn small ghost" onclick="App.setSlack(true,\'NIGHT\')">Désactiver le salon Night Shift</button>' : '');
     }).catch(function () {});
     api('listUsers').then(function (us) {
       $('ulist').innerHTML = '<div class="list">' + us.map(function (u) {
@@ -3081,7 +3205,7 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
         .then(function (r) { flash(r.cree ? 'Utilisateur créé' : 'Utilisateur modifié'); go('users', {}, true); }).catch(showError);
     },
     matTotals: function () {
-      var d = S.mat, tc = { en_stock: 0, hors_service: 0, en_reparation: 0, total: 0 };
+      var d = S.mat, tc = { en_stock: 0, hors_service: 0, en_reparation: 0, total: 0 }, ts = { en_stock: 0, hors_service: 0, total: 0 };
       if (!d || !$('matTable')) return;
       d.equipements.forEach(function (e) {
         var cells = document.querySelectorAll('[data-eq="' + e.id + '"]'), tot = 0, saisi = false, parts = { en_stock: 0, hors_service: 0, en_reparation: 0 };
@@ -3099,7 +3223,8 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
         }
         var t = $('tot-' + e.id);
         if (t) t.textContent = saisi ? (e.consommable ? fmtM(tot) : tot) : '';
-        if (!e.consommable && saisi) { Object.keys(parts).forEach(function (k) { tc[k] += parts[k]; }); tc.total += tot; }
+        if (e.sac && saisi) { ts.en_stock += parts.en_stock; ts.hors_service += parts.hors_service; ts.total += tot; }
+        else if (!e.consommable && saisi) { Object.keys(parts).forEach(function (k) { tc[k] += parts[k]; }); tc.total += tot; }
         var al = $('al-' + e.id);
         if (al) {
           var niv = !saisi ? '' : (e.seuil_rouge && tot < e.seuil_rouge ? 'rouge' : (e.seuil_orange && tot < e.seuil_orange ? 'orange' : ''));
@@ -3119,6 +3244,16 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
         }
       });
       Object.keys(tc).forEach(function (k) { $('tc-' + k).textContent = tc[k]; });
+      Object.keys(ts).forEach(function (k) { if ($('ts-' + k)) $('ts-' + k).textContent = ts[k]; });
+    },
+    // Clôturer : enregistre ce qui est à l'écran, puis le serveur envoie le rapport (message Slack + PDF) au salon Night Shift.
+    clotMat: function () {
+      var l = lignesMat();
+      if (!confirm('Clôturer l\'inventaire (matériels et sacs) de ' + moisLib(S.moisMat) + ' ? Le rapport (message + PDF) part dans le salon Slack Night Shift.')) return;
+      api('saveInventaireMateriel', { mois: S.moisMat, lignes: l }).then(function () { return api('cloturerInventaireMateriel', { mois: S.moisMat }); }).then(function (r) {
+        flash(r.slack ? '✔ Inventaire clôturé : rapport envoyé dans Slack' : '✔ Inventaire clôturé (Slack non configuré : rien envoyé)', 'ok');
+        go('materiel', { mois: S.moisMat }, true);
+      }).catch(showError);
     },
     saveMat: function () {
       var lignes = {};
@@ -3140,15 +3275,17 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
     },
     exportMat: function () {
       var d = S.mat, lignes = [['Mois', 'Équipement', 'En stock', 'Hors service', 'En réparation', 'Total', 'Saisi par', 'Commentaire']];
-      var tot = [0, 0, 0, 0], conso = [];
+      var tot = [0, 0, 0, 0], conso = [], sacs = [], tS = [0, 0, 0];
       d.equipements.forEach(function (e) {
         var v = d.inventaire[e.id]; if (!v) return;
+        if (e.sac) { sacs.push([d.mois, e.nom, v.en_stock, v.hors_service, '', v.total, v.par, v.commentaire]); tS[0] += v.en_stock; tS[1] += v.hors_service; tS[2] += v.total; return; }
         if (e.consommable) { conso.push([d.mois, e.nom + ' (consommable, ' + fmtM(v.en_stock) + ')', v.en_stock, '', '', '', v.par, v.commentaire]); return; }
         lignes.push([d.mois, e.nom, v.en_stock, v.hors_service, v.en_reparation, v.total, v.par, v.commentaire]);
         tot[0] += v.en_stock; tot[1] += v.hors_service; tot[2] += v.en_reparation; tot[3] += v.total;
       });
       lignes.push([d.mois, 'TOTAL (hors consommables)'].concat(tot).concat(['', '']));
       lignes = lignes.concat(conso);
+      if (sacs.length) lignes = lignes.concat([['Mois', 'Sacs', 'Au dépôt', 'Abîmés', '', 'Total', 'Saisi par', 'Commentaire']], sacs, [[d.mois, 'TOTAL SACS', tS[0], tS[1], '', tS[2], '', '']]);
       telecharger(lignes, 'inventaire-materiel-' + d.mois + '.csv');
     },
     install: function () { if (!installEvt) return; installEvt.prompt(); installEvt.userChoice.then(function () { installEvt = null; drawInstall(); }); },
