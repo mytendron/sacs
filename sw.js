@@ -1,7 +1,7 @@
 /* Service worker : permet l'installation sur l'écran d'accueil et l'ouverture de l'app sans réseau.
    La page est toujours rechargée depuis le serveur quand le réseau est là (mises à jour immédiates).
    Les échanges avec Google (données) ne sont jamais mis en cache. */
-var CACHE = 'sacs-2.3.0';
+var CACHE = 'sacs-2.4.0';
 var FICHIERS = ['./', './index.html', './manifest.webmanifest', './icon-192.png', './icon-512.png', './apple-touch-icon.png', './html5-qrcode.min.js', './montserrat-400.woff2', './montserrat-600.woff2', './montserrat-700.woff2', './qrcode-generator.js'];
 self.addEventListener('install', function (e) {
   e.waitUntil(caches.open(CACHE).then(function (c) { return c.addAll(FICHIERS); }).then(function () { return self.skipWaiting(); }));
