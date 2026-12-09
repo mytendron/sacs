@@ -1664,7 +1664,7 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
 <script>
 (function () {
   'use strict';
-  var VERSION = '2.4.0';
+  var VERSION = '2.4.1';
   var COUL = COULEURS.slice();
   var ZONES_LIB = { EN_ROUTE: 'En route', STAGING: 'Staging (rolls)', DISPONIBLE: 'À disposition', NEUF: 'Neufs emballés', RETIRE: 'Retirés (abîmés)' };
   var STATUT_LIB = { A_PREPARER: 'À préparer', EN_ROUTE: 'En route', COMPLET: 'Complet', ECART: 'Écart', RETOUR_EN_COURS: 'Retour en cours' };
@@ -3192,7 +3192,7 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
       telecharger(lignes, 'ecarts-sacs-' + S.date + '.csv');
     },
     setSlack: function (off, canal) {
-      api('setSlack', { canal: canal || '', url: off ? '' : $(canal ? 'slackAmUrl' : 'slackUrl').value.trim() }).then(function (r) { flash(r.configure ? 'Slack connecté' : 'Slack désactivé'); go('users', {}, true); }).catch(showError);
+      api('setSlack', { canal: canal || '', url: off ? '' : $({ AM: 'slackAmUrl', NIGHT: 'slackNightUrl' }[canal] || 'slackUrl').value.trim() }).then(function (r) { flash(r.configure ? 'Slack connecté' : 'Slack désactivé'); go('users', {}, true); }).catch(showError);
     },
     testSlack: function (canal) { api('testSlack', { canal: canal || '' }).then(function () { flash('Message de test envoyé dans Slack'); }).catch(showError); },
     debloquer: function (id) { api('debloquer', { identifiant: id }).then(function () { flash(id + ' débloqué'); }).catch(showError); },
