@@ -251,13 +251,18 @@ function migrerEquipements(store) {
     else e.type = 'materiel';
     return e;
   });
-  // Inventaire mensuel des sacs : une ligne par couleur (ajoutée une seule fois ; un responsable peut la retirer).
-  if (!store.read('Equipements').some(function (e) { return String(e.type || '').trim() === 'sac' || /^SAC_/.test(String(e.id || '')); })) {
-    store.append('Equipements', COULEURS.map(function (c, i) {
-      return { id: 'SAC_' + c.toUpperCase(), nom: NOMS_SACS[c], ordre: 101 + i, actif: 'TRUE', cree_le: new Date().toISOString(), type: 'sac', unite: '', seuil_orange: '', seuil_rouge: '' };
+  // Inventaire mensuel des sacs : comptage global par zone, sans couleur (une ligne par zone, ajoutée une seule fois).
+  // Les lignes par couleur de la v2.4.0 sont retirées à ce moment-là (leur historique reste).
+  if (!store.read('Equipements').some(function (e) { return /^SAC_Z_/.test(String(e.id || '')); })) {
+    store.update('Equipements', function (e) { return /^SAC_/.test(String(e.id || '')); }, function (e) { e.actif = 'FALSE'; return e; });
+    store.append('Equipements', ZONES_COMPTEES.map(function (z, i) {
+      return { id: 'SAC_Z_' + z, nom: NOMS_ZONES_SACS[z], ordre: 101 + i, actif: 'TRUE', cree_le: new Date().toISOString(), type: 'sac', unite: '', seuil_orange: '', seuil_rouge: '' };
     }));
   }
 }
+// Zones comptées à l'inventaire mensuel (les sacs « en route » sont chez les chauffeurs).
+var ZONES_COMPTEES = ['STAGING', 'DISPONIBLE', 'NEUF', 'RETIRE'];
+var NOMS_ZONES_SACS = { STAGING: 'Sacs · Staging (rolls)', DISPONIBLE: 'Sacs · À disposition', NEUF: 'Sacs · Neufs emballés', RETIRE: 'Sacs · Retirés (abîmés)' };
 
 var COULEURS = ['bleu', 'jaune', 'orange', 'noir', 'vert'];
 var NOMS_SACS = { bleu: 'Sacs bleus', jaune: 'Sacs jaunes', orange: 'Sacs orange', noir: 'Sacs noirs', vert: 'Sacs verts' };
@@ -799,7 +804,8 @@ function createCore(store, opts) {
     return store.read('Equipements').map(function (e) {
       var conso = s(e.type) === 'consommable';
       return { id: s(e.id), nom: s(e.nom), ordre: n(e.ordre), actif: isTrue(e.actif), consommable: conso, sac: s(e.type) === 'sac',
-        couleur: s(e.type) === 'sac' ? s(e.id).replace(/^SAC_/, '').toLowerCase() : '',
+        zone: /^SAC_Z_/.test(s(e.id)) ? s(e.id).slice(6) : '',
+        couleur: s(e.type) === 'sac' && !/^SAC_Z_/.test(s(e.id)) ? s(e.id).replace(/^SAC_/, '').toLowerCase() : '',
         unite: s(e.unite), seuil_orange: conso ? n(e.seuil_orange) : 0, seuil_rouge: conso ? n(e.seuil_rouge) : 0 };
     });
   }
@@ -825,14 +831,25 @@ function createCore(store, opts) {
     }).filter(function (a) { return a.niveau; });
   }
 
-  // Sacs avec QR connus de l'app, par couleur (hors retirés), dont ceux encore sur la route.
-  function sacsApp() {
-    var o = {};
+  // Stock scanné (sacs avec QR) par zone, avec le détail par couleur.
+  function stockScanne() {
+    var zones = {};
+    ZONES.forEach(function (z) { zones[z] = { total: 0, couleurs: {} }; });
     store.read('Sacs').forEach(function (b) {
-      var z = s(b.zone) || 'DISPONIBLE', c = s(b.couleur);
-      if (!c || z === 'RETIRE') return;
-      o[c] = o[c] || { total: 0, en_route: 0 };
-      o[c].total++; if (z === 'EN_ROUTE') o[c].en_route++;
+      var z = s(b.zone) || 'DISPONIBLE', c = s(b.couleur) || 'inconnue';
+      zones[z] = zones[z] || { total: 0, couleurs: {} };
+      zones[z].total++; zones[z].couleurs[c] = (zones[z].couleurs[c] || 0) + 1;
+    });
+    return zones;
+  }
+  // Dernier inventaire par scan de chaque zone pendant le mois (pour reprendre son chiffre dans le comptage mensuel).
+  function scansDuMois(mois) {
+    var o = {}, inv = [];
+    try { inv = store.read('Inventaires'); } catch (e) { }
+    inv.forEach(function (i) {
+      var h = s(i.horodatage), z = s(i.zone);
+      if (h.slice(0, 7) !== mois) return;
+      if (!o[z] || h > o[z].le) o[z] = { le: h, nb: n(i.trouves) + n(i.en_trop), par: s(i.par) };
     });
     return o;
   }
@@ -855,7 +872,7 @@ function createCore(store, opts) {
     }
     return { mois: mois, equipements: equipements, inventaire: lignesDe(mois), moisPrecedent: prec,
       precedent: prec ? lignesDe(prec) : {}, moisDisponibles: Object.keys(moisDispo).sort().reverse(),
-      alertes: alertesConsommables(), sacsApp: sacsApp(), cloture: lireParam('inventaire_cloture_' + mois, null), me: me };
+      alertes: alertesConsommables(), stockScanne: stockScanne(), scans: scansDuMois(mois), cloture: lireParam('inventaire_cloture_' + mois, null), me: me };
   }
   // ------------------------------------------------------- clôture de l'inventaire mensuel des matériels
   var MOIS_FR = ['janvier', 'février', 'mars', 'avril', 'mai', 'juin', 'juillet', 'août', 'septembre', 'octobre', 'novembre', 'décembre'];
@@ -866,17 +883,17 @@ function createCore(store, opts) {
     var inv = store.read('InventairesMateriel'), cur = {}, prec = {}, moisPrec = '';
     inv.forEach(function (l) { var m = s(l.mois); if (m < mois && m > moisPrec) moisPrec = m; });
     inv.forEach(function (l) { if (s(l.mois) === mois) cur[s(l.equipement_id)] = l; else if (moisPrec && s(l.mois) === moisPrec) prec[s(l.equipement_id)] = l; });
-    var lignes = [], manquants = [], tot = { en_stock: 0, hors_service: 0, en_reparation: 0, total: 0 }, totSacs = { en_stock: 0, hors_service: 0, total: 0 }, app = sacsApp();
+    var lignes = [], manquants = [], tot = { en_stock: 0, hors_service: 0, en_reparation: 0, total: 0 }, totSacs = { total: 0, abimes: 0 }, st = stockScanne();
     eqs.forEach(function (e) {
       var l = cur[e.id];
       if (!l) { if (e.actif) manquants.push(e.nom); return; }
-      var o = { nom: e.nom, consommable: e.consommable, sac: e.sac, app: e.sac ? (app[e.couleur] || { total: 0, en_route: 0 }) : null, en_stock: n(l.en_stock), hors_service: n(l.hors_service), en_reparation: n(l.en_reparation),
+      var o = { nom: e.nom, consommable: e.consommable, sac: e.sac, zone: e.zone, scan: e.zone ? st[e.zone] || { total: 0, couleurs: {} } : null, en_stock: n(l.en_stock), hors_service: n(l.hors_service), en_reparation: n(l.en_reparation),
         total: n(l.total), commentaire: s(l.commentaire), ecart: prec[e.id] ? n(l.total) - n(prec[e.id].total) : null, alerte: niveauAlerte(e, n(l.en_stock)) };
-      if (e.sac) ['en_stock', 'hors_service', 'total'].forEach(function (k) { totSacs[k] += o[k]; });
+      if (e.sac) { totSacs.total += o.total; if (e.zone === 'RETIRE') totSacs.abimes += o.total; else totSacs.abimes += o.hors_service; }
       else if (!e.consommable) ['en_stock', 'hors_service', 'en_reparation', 'total'].forEach(function (k) { tot[k] += o[k]; });
       lignes.push(o);
     });
-    return { mois: mois, libelle: moisLib(mois), moisPrecedent: moisPrec, lignes: lignes, manquants: manquants, totaux: tot, totauxSacs: totSacs };
+    return { mois: mois, libelle: moisLib(mois), moisPrecedent: moisPrec, lignes: lignes, manquants: manquants, totaux: tot, totauxSacs: totSacs, enRoute: (st.EN_ROUTE || {}).total || 0 };
   }
   function messageInventaire(r, me, urlPdf, correction) {
     function ec(x) { return x.ecart ? ' · ' + (x.ecart > 0 ? '+' : '') + x.ecart + ' vs ' + MOIS_FR[Number(r.moisPrecedent.slice(5, 7)) - 1] : ''; }
@@ -891,10 +908,11 @@ function createCore(store, opts) {
     });
     if (sacs.length) {
       var ts = r.totauxSacs;
-      l.push('*Sacs* : *' + ts.total + '* · ' + ts.en_stock + ' au dépôt · ' + ts.hors_service + ' abîmés');
+      l.push('*Sacs (comptage par zone)* : *' + ts.total + '*' + (ts.abimes ? ' · dont ' + ts.abimes + ' abîmés' : ''));
       sacs.forEach(function (x) {
-        l.push('• ' + x.nom + ' : ' + x.total + (x.hors_service ? ' (' + x.hors_service + (x.hors_service > 1 ? ' abîmés)' : ' abîmé)') : '') + ec(x) + (x.commentaire ? ' · _' + x.commentaire + '_' : ''));
+        l.push('• ' + x.nom.replace(/^Sacs · /, '') + ' : ' + x.total + (x.scan ? ' (' + x.scan.total + ' avec QR)' : '') + ec(x) + (x.commentaire ? ' · _' + x.commentaire + '_' : ''));
       });
+      if (r.enRoute) l.push('_Sur la route selon l\'app : ' + r.enRoute + ' sacs avec QR_');
     }
     if (urlPdf) l.push(':page_facing_up: <' + urlPdf + '|Rapport PDF ' + r.libelle + '>');
     return l.join('\n');
@@ -920,7 +938,7 @@ function createCore(store, opts) {
     if (j === dernier) {
       if (lireParam('inventaire_cloture_' + mois, null)) return '';
       return ':bell: *Rappel : inventaire mensuel des matériels et des sacs de ' + moisLib(mois) + '* à faire ce soir.\n' +
-        'App MyTendron Logistique → *Matériels · inventaire mensuel* → saisir chaque équipement et les sacs par couleur → *Enregistrer* → *Clôturer l\'inventaire*. Le rapport arrivera ici.';
+        'App MyTendron Logistique → *Matériels · inventaire mensuel* → saisir chaque équipement et les sacs par zone → *Enregistrer* → *Clôturer l\'inventaire*. Le rapport arrivera ici.';
     }
     if (j === 2) {
       var pm = new Date(Date.UTC(y, m - 2, 1)), mp = pm.getUTCFullYear() + '-' + ('0' + (pm.getUTCMonth() + 1)).slice(-2);
@@ -933,7 +951,7 @@ function createCore(store, opts) {
     var me = auth(req, 'manager');
     var mois = checkMois(req.mois);
     var noms = {}, conso = {}, sac = {};
-    lireEquipements().forEach(function (e) { noms[e.id] = e.nom; conso[e.id] = e.consommable; sac[e.id] = e.sac; });
+    lireEquipements().forEach(function (e) { noms[e.id] = e.nom; conso[e.id] = e.consommable; sac[e.id] = e.sac ? (e.zone ? 'zone' : 'couleur') : ''; });
     var lignes = (req.lignes || []).filter(function (l) { return noms[s(l.equipement_id)] !== undefined; });
     var parId = {};
     lignes.forEach(function (l) {
@@ -941,6 +959,7 @@ function createCore(store, opts) {
           c = Math.max(0, Math.round(n(l.en_reparation)));
       if (conso[s(l.equipement_id)]) { b = 0; c = 0; }
       if (sac[s(l.equipement_id)]) c = 0;
+      if (sac[s(l.equipement_id)] === 'zone') b = 0;
       parId[s(l.equipement_id)] = { mois: mois, equipement_id: s(l.equipement_id), equipement: noms[s(l.equipement_id)],
         en_stock: a, hors_service: b, en_reparation: c, total: a + b + c, commentaire: s(l.commentaire),
         par: me.identifiant, saisi_le: nowIso() };
@@ -1102,6 +1121,12 @@ function createCore(store, opts) {
     st.inventaires = inv.slice(-10).reverse();
     st.sacsParZone = {};
     if (req.zone) st.sacsParZone[s(req.zone)] = store.read('Sacs').filter(function (b) { return s(b.zone) === s(req.zone); }).map(function (b) { return s(b.qr); });
+    // Dernier comptage mensuel des sacs par zone (Matériels), pour comparer au stock scanné.
+    var eqZ = {}, cm = { mois: '', zones: {} };
+    lireEquipements().forEach(function (e) { if (e.zone) eqZ[e.id] = e.zone; });
+    store.read('InventairesMateriel').forEach(function (l) { if (eqZ[s(l.equipement_id)] && s(l.mois) > cm.mois) cm.mois = s(l.mois); });
+    if (cm.mois) store.read('InventairesMateriel').forEach(function (l) { if (s(l.mois) === cm.mois && eqZ[s(l.equipement_id)]) cm.zones[eqZ[s(l.equipement_id)]] = n(l.total); });
+    st.comptageMensuel = cm;
     st.me = me;
     return st;
   }
@@ -1134,7 +1159,9 @@ function createCore(store, opts) {
       manquants: manquants.length, en_trop: enTrop.length, manquants_liste: manquants.slice(0, 300).join(' '),
       en_trop_liste: enTrop.slice(0, 300).map(function (x) { return x.qr + '(' + x.zone + ')'; }).join(' '), corrige: corrige ? 'TRUE' : '', par: me.identifiant }]);
     trace(me, 'Inventaire ' + zone, '', '', { attendus: attendus.length, trouves: trouves.length, manquants: manquants.length, enTrop: enTrop.length, corrige: corrige });
-    return { zone: zone, attendus: attendus.length, trouves: trouves.length, manquants: manquants, enTrop: enTrop, corrige: corrige };
+    var couleurs = {};
+    Object.keys(scannes).forEach(function (q) { var c = (parQr[q] && s(parQr[q].couleur)) || couleurDuQr(q) || 'inconnue'; couleurs[c] = (couleurs[c] || 0) + 1; });
+    return { zone: zone, attendus: attendus.length, trouves: trouves.length, manquants: manquants, enTrop: enTrop, corrige: corrige, scannes: Object.keys(scannes).length, couleurs: couleurs };
   }
 
   // ------------------------------------------------------- rapports (phase 3)
@@ -1664,7 +1691,7 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
 <script>
 (function () {
   'use strict';
-  var VERSION = '2.4.1';
+  var VERSION = '2.5.0';
   var COUL = COULEURS.slice();
   var ZONES_LIB = { EN_ROUTE: 'En route', STAGING: 'Staging (rolls)', DISPONIBLE: 'À disposition', NEUF: 'Neufs emballés', RETIRE: 'Retirés (abîmés)' };
   var STATUT_LIB = { A_PREPARER: 'À préparer', EN_ROUTE: 'En route', COMPLET: 'Complet', ECART: 'Écart', RETOUR_EN_COURS: 'Retour en cours' };
@@ -2240,6 +2267,8 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
     }).catch(showError);
   };
 
+  var ZONES_COURT = { EN_ROUTE: 'Route', STAGING: 'Staging', DISPONIBLE: 'Dispo', NEUF: 'Neufs', RETIRE: 'Retirés' };
+  function moisCourt(m) { return m ? m.slice(5, 7) + '/' + m.slice(0, 4) : ''; }
   Screens.stock = function () {
     setHeader('Stock de sacs', true);
     render('<div id="sbody" class="muted">Chargement…</div>');
@@ -2251,8 +2280,19 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
           '<button class="btn accent" onclick="App.go(\'stockScan\',{kind:\'inventaire\'})">Inventaire par scan</button></div>' +
           '<div class="grid2" style="margin-bottom:12px"><button class="btn ghost" onclick="App.go(\'qrRemplacer\')">QR à remplacer (' + st.qrARemplacer + ')</button>' +
           '<button class="btn ghost" onclick="App.go(\'importSacs\')">Importer la liste des sacs</button></div>' : '') +
-        '<div class="card"><table><tr><th>Zone</th><th class="num">Sacs</th></tr>' + zones.map(function (z) { return '<tr><td>' + ZONES_LIB[z] + '</td><td class="num">' + (st.parZone[z] || 0) + '</td></tr>'; }).join('') + '</table></div>' +
-        '<div class="card"><table><tr><th>Couleur</th>' + zones.map(function (z) { return '<th class="num">' + ZONES_LIB[z].split(' ')[0] + '</th>'; }).join('') + '</tr>' +
+        (function () {
+          var cm = st.comptageMensuel || { mois: '', zones: {} }, avecCm = !!cm.mois;
+          return '<div class="card"><table><tr><th>Zone</th><th class="num">Scannés (QR)</th>' + (avecCm ? '<th class="num">Comptés ' + esc(moisCourt(cm.mois)) + '</th><th class="num">Sans QR / non scannés</th>' : '') + '</tr>' +
+            zones.map(function (z) {
+              var q = st.parZone[z] || 0, c = cm.zones[z];
+              return '<tr><td>' + ZONES_LIB[z] + '</td><td class="num">' + q + '</td>' + (avecCm ? '<td class="num">' + (c != null ? c : '–') + '</td><td class="num">' +
+                (c == null ? '' : c - q < 0 ? '<b style="color:var(--warn)">' + (c - q) + '</b>' : (c - q)) + '</td>' : '') + '</tr>';
+            }).join('') + '</table>' +
+            '<p class="muted" style="margin:8px 0 0">' + (avecCm ? 'Comptés = comptage mensuel par zone (Matériels), sacs avec et sans QR. Un chiffre orange = des sacs avec QR enregistrés dans la zone n\'ont pas été comptés : faites un inventaire par scan.'
+              : 'Le comptage mensuel par zone se fait dans Matériels · inventaire mensuel.') + '</p>' +
+            (role('manager') ? '<div style="height:8px"></div><button class="btn small ghost" onclick="App.go(\'materiel\')">Comptage mensuel par zone</button>' : '') + '</div>';
+        })() +
+        '<div class="card"><b>Sacs avec QR par couleur et par zone</b><table style="margin-top:6px"><tr><th>Couleur</th>' + zones.map(function (z) { return '<th class="num">' + ZONES_COURT[z] + '</th>'; }).join('') + '</tr>' +
         Object.keys(st.parCouleur).sort().map(function (c) { return '<tr><td><span class="dot c-' + esc(c) + '"></span> ' + esc(c) + '</td>' + zones.map(function (z) { return '<td class="num">' + (st.parCouleur[c][z] || 0) + '</td>'; }).join('') + '</tr>'; }).join('') + '</table></div>' +
         (st.inventaires.length ? '<h2>Derniers inventaires</h2><div class="list">' + st.inventaires.map(function (i) {
           return '<div class="item"><span class="grow"><b>' + esc(ZONES_LIB[i.zone] || i.zone) + '</b> · ' + esc(i.trouves) + ' / ' + esc(i.attendus) + ' trouvés' +
@@ -2263,7 +2303,7 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
           return '<div class="item"><span class="dot c-' + esc(m.couleur || 'inconnue') + '"></span><span class="grow">' + esc(m.qr) + '<br><span class="muted">' +
             esc(ZONES_LIB[m.de_zone] || m.de_zone || 'nouveau') + ' → ' + esc(ZONES_LIB[m.vers_zone] || m.vers_zone) + (m.motif ? ' · ' + esc(m.motif) : '') + ' · ' + esc(m.par) + '</span></span></div>';
         }).join('') + '</div>' : '') +
-        '<p class="muted">Les sacs sans QR (comptés par couleur) ne sont pas suivis par zone.</p>';
+        '';
       $('sbody').outerHTML = html;
     }).catch(showError);
   };
@@ -2275,7 +2315,7 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
     var inv = p.kind === 'inventaire';
     setHeader(inv ? 'Inventaire par scan' : 'Mouvement de stock', true);
     S.liste = { kind: p.kind, qrs: [] };
-    var zonesOpt = Object.keys(ZONES_LIB).filter(function (z) { return !inv || z !== 'EN_ROUTE'; }).map(function (z) { return '<option value="' + z + '">' + ZONES_LIB[z] + '</option>'; }).join('');
+    var zonesOpt = Object.keys(ZONES_LIB).filter(function (z) { return !inv || z !== 'EN_ROUTE'; }).map(function (z) { return '<option value="' + z + '"' + (p.zone === z ? ' selected' : '') + '>' + ZONES_LIB[z] + '</option>'; }).join('');
     render((inv ? '<div class="card"><label style="margin-top:0">Zone inventoriée</label><select id="lzone">' + zonesOpt + '</select>' +
         '<p class="muted">Scannez tous les sacs présents dans cette zone, puis « Comparer ».</p></div>'
       : '<div class="card"><label style="margin-top:0">Mouvement</label><select id="ltype" onchange="App.typeMvt()">' + Object.keys(TYPES_MVT).map(function (t) { return '<option value="' + t + '">' + TYPES_MVT[t] + '</option>'; }).join('') + '</select>' +
@@ -2485,6 +2525,7 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
     return Math.round(mult > 1 && x >= 1000 ? x : x * mult);
   }
   function fmtM(v) { return (v / 1e6).toFixed(3) + ' M'; }
+  var ZONES_COMPTEES_FRONT = ['STAGING', 'DISPONIBLE', 'NEUF', 'RETIRE'];
   function alerteHtml(a) {
     var rouge = a.niveau === 'rouge';
     return '<div class="card" style="border:2px solid ' + (rouge ? 'var(--bad)' : 'var(--warn)') + ';background:' + (rouge ? '#fbe1e1' : '#fff1dc') + '">' +
@@ -2507,7 +2548,8 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
       var edit = role('manager');
       var actifs = d.equipements.filter(function (e) { return (e.actif || d.inventaire[e.id]) && !e.sac; });
       var sacsEq = d.equipements.filter(function (e) { return (e.actif || d.inventaire[e.id]) && e.sac; });
-      var app = d.sacsApp || {};
+      var st = d.stockScanne || {}, scans = d.scans || {};
+      function detailCouleurs(z) { var c = (st[z] || {}).couleurs || {}; return Object.keys(c).sort().map(function (k) { return c[k] + ' ' + esc(k); }).join(' · '); }
       var dejaSaisi = Object.keys(d.inventaire).length > 0;
       var cellNum = 'style="text-align:center;padding:10px 6px" type="number" min="0" inputmode="numeric"';
       var LIB = { en_stock: 'En stock', hors_service: 'Hors service', en_reparation: 'En réparation' }, LIBS = { en_stock: 'Au dépôt', hors_service: 'Abîmés' };
@@ -2534,18 +2576,30 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
               '<div id="al-' + esc(e.id) + '" style="margin-top:8px"></div>' +
               '<div class="muted" style="font-size:12px;margin-top:4px">Virgule ou point acceptés ; vous pouvez aussi taper le nombre complet (1345000). Alerte orange sous ' + fmtM(e.seuil_orange) + ', rouge sous ' + fmtM(e.seuil_rouge) + '. Non compté dans le total général.</div></div>';
           }
+          if (e.zone) {
+            var z = e.zone, nbScan = (st[z] || {}).total || 0, sc = scans[z], dc = detailCouleurs(z);
+            return '<div class="card" style="padding:12px"><div class="row" style="margin-bottom:6px"><b class="grow">' + esc(ZONES_LIB[z] || e.nom) + '</b>' +
+              '<span>Comptés <b id="tot-' + esc(e.id) + '" style="font-size:18px">' + (v.total != null ? v.total : '') + '</b></span>' + ecart + '</div>' +
+              (edit ? '<input style="text-align:center;padding:10px 6px;font-size:20px" type="number" min="0" inputmode="numeric" placeholder="Nombre de sacs (toutes couleurs)" data-eq="' + esc(e.id) + '" data-k="en_stock" data-zone="' + z + '" data-scan="' + nbScan + '" value="' + (v.en_stock != null ? v.en_stock : '') + '" oninput="App.matTotals()">'
+                    : '<div style="font-size:18px;padding:8px 0">' + (v.total != null ? v.total : '–') + '</div>') +
+              '<div class="muted" style="font-size:12px;margin-top:6px">Stock scanné (avec QR) : <b>' + nbScan + '</b>' + (dc ? ' · ' + dc : '') + '</div>' +
+              '<div id="sz-' + esc(e.id) + '" style="font-size:13px;margin-top:4px"></div>' +
+              (edit ? '<div class="row" style="margin-top:8px;gap:8px;flex-wrap:wrap">' + (sc ? '<button class="btn small ghost" onclick="App.repriseScan(\'' + jsq(e.id) + '\',' + sc.nb + ')">Reprendre le scan du ' + esc(new Date(sc.le).toLocaleDateString('fr-FR', { day: '2-digit', month: '2-digit' })) + ' : ' + sc.nb + '</button>' : '') +
+                '<button class="btn small ghost" onclick="App.go(\'stockScan\',{kind:\'inventaire\',zone:\'' + z + '\'})">Compter précisément par scan</button></div>' : '') + '</div>';
+          }
           return '<div class="card" style="padding:12px"><div class="row" style="margin-bottom:6px"><b class="grow">' + esc(e.nom) + (e.actif ? '' : ' <span class="muted">(retiré)</span>') + '</b>' +
             '<span>Total <b id="tot-' + esc(e.id) + '" style="font-size:18px">' + (v.total != null ? v.total : '') + '</b></span>' + ecart + '</div>' +
-            (e.sac ? '<div class="grid2">' + inp('en_stock') + inp('hors_service') + '</div><div class="muted" style="font-size:12px;margin-top:4px">Dans l\'app : ' +
-              ((app[e.couleur] || {}).total || 0) + ' sacs avec QR' + ((app[e.couleur] || {}).en_route ? ', dont ' + app[e.couleur].en_route + ' encore sur la route' : '') + '</div>'
+            (e.sac ? '<div class="grid2">' + inp('en_stock') + inp('hors_service') + '</div>'
               : '<div class="grid3">' + inp('en_stock') + inp('hors_service') + inp('en_reparation') + '</div>') + '</div>';
         }
         return actifs.map(carte).join('') + '</div>' +
         '<div class="card" style="background:#3a3a3a0d"><b>Total tous équipements</b> <span class="muted">(hors consommables)</span><table style="margin-top:6px"><tr><th class="num">En stock</th><th class="num">Hors service</th><th class="num">En réparation</th><th class="num">Total</th></tr>' +
         '<tr><td class="num"><b id="tc-en_stock"></b></td><td class="num"><b id="tc-hors_service"></b></td><td class="num"><b id="tc-en_reparation"></b></td><td class="num"><b id="tc-total"></b></td></tr></table></div>' +
-        (sacsEq.length ? '<h2 style="margin:16px 4px 8px">Sacs (comptage par couleur)</h2>' + sacsEq.map(carte).join('') +
-          '<div class="card" style="background:#3a3a3a0d"><b>Total sacs</b><table style="margin-top:6px"><tr><th class="num">Au dépôt</th><th class="num">Abîmés</th><th class="num">Total</th></tr>' +
-          '<tr><td class="num"><b id="ts-en_stock"></b></td><td class="num"><b id="ts-hors_service"></b></td><td class="num"><b id="ts-total"></b></td></tr></table></div>' : '');
+        (sacsEq.length ? '<h2 style="margin:16px 4px 4px">Sacs · comptage rapide par zone</h2><p class="muted" style="margin:0 4px 8px">Comptez tous les sacs de chaque zone, avec ou sans QR, sans trier les couleurs. ' +
+          'Le stock scanné (sacs avec QR) est rappelé pour comparer.</p>' + sacsEq.map(carte).join('') +
+          '<div class="card" style="background:#3a3a3a0d"><b>Total sacs comptés</b><table style="margin-top:6px"><tr><th class="num">Total</th><th class="num">dont abîmés</th><th class="num">Avec QR (scan)</th></tr>' +
+          '<tr><td class="num"><b id="ts-total"></b></td><td class="num"><b id="ts-abimes"></b></td><td class="num"><b>' + ZONES_COMPTEES_FRONT.reduce(function (a, z) { return a + ((st[z] || {}).total || 0); }, 0) + '</b></td></tr></table>' +
+          ((st.EN_ROUTE || {}).total ? '<p class="muted" style="margin:6px 0 0">Sur la route selon l\'app : ' + st.EN_ROUTE.total + ' sacs avec QR (non comptés ici).</p>' : '') + '</div>' : '');
       })();
       if (role('responsable')) {
         html += '<div class="card"><h2>Liste des équipements</h2><div class="row"><input id="newEq" class="grow" placeholder="Nouvel équipement (ex. Scanner Zebra)"><button class="btn small" onclick="App.addEquip()">Ajouter</button></div>' +
@@ -2932,6 +2986,8 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
         stopScanner();
         $('lresultat').innerHTML = '<div class="card"><h2>Résultat · ' + esc(ZONES_LIB[r.zone]) + '</h2><div class="grid3">' + kpi(r.trouves + ' / ' + r.attendus, 'trouvés') +
           kpi(r.manquants.length, 'manquants', r.manquants.length > 0) + kpi(r.enTrop.length, 'en trop') + '</div>' +
+          (r.couleurs ? '<p><b>' + r.scannes + ' sac(s) scanné(s) dans la zone</b> · ' + Object.keys(r.couleurs).sort().map(function (c) { return '<span class="dot c-' + esc(c) + '"></span> ' + r.couleurs[c] + ' ' + esc(c); }).join(' · ') + '</p>' : '') +
+          (role('manager') ? '<p class="muted">Ce chiffre peut être repris dans le comptage mensuel de la zone (Matériels · inventaire mensuel → « Reprendre le scan »).</p>' : '') +
           (r.manquants.length ? '<p><b>Manquants</b> (attendus dans cette zone, non scannés) :<br><span class="muted">' + r.manquants.map(esc).join(', ') + '</span></p>' : '') +
           (r.enTrop.length ? '<p><b>En trop</b> (scannés ici, enregistrés ailleurs) :<br><span class="muted">' + r.enTrop.map(function (x) { return esc(x.qr) + ' (' + esc(ZONES_LIB[x.zone] || x.zone) + ')'; }).join(', ') + '</span></p>' +
             (r.corrige ? '<p style="color:var(--ok)"><b>Stock corrigé ✔</b></p>' : '<button class="btn ghost" onclick="App.finInventaire(true)">Ranger les sacs en trop dans cette zone</button>') : '') + '</div>';
@@ -3205,7 +3261,7 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
         .then(function (r) { flash(r.cree ? 'Utilisateur créé' : 'Utilisateur modifié'); go('users', {}, true); }).catch(showError);
     },
     matTotals: function () {
-      var d = S.mat, tc = { en_stock: 0, hors_service: 0, en_reparation: 0, total: 0 }, ts = { en_stock: 0, hors_service: 0, total: 0 };
+      var d = S.mat, tc = { en_stock: 0, hors_service: 0, en_reparation: 0, total: 0 }, ts = { total: 0, abimes: 0 };
       if (!d || !$('matTable')) return;
       d.equipements.forEach(function (e) {
         var cells = document.querySelectorAll('[data-eq="' + e.id + '"]'), tot = 0, saisi = false, parts = { en_stock: 0, hors_service: 0, en_reparation: 0 };
@@ -3223,8 +3279,14 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
         }
         var t = $('tot-' + e.id);
         if (t) t.textContent = saisi ? (e.consommable ? fmtM(tot) : tot) : '';
-        if (e.sac && saisi) { ts.en_stock += parts.en_stock; ts.hors_service += parts.hors_service; ts.total += tot; }
+        if (e.sac && saisi) { ts.total += tot; ts.abimes += e.zone === 'RETIRE' ? tot : parts.hors_service; }
         else if (!e.consommable && saisi) { Object.keys(parts).forEach(function (k) { tc[k] += parts[k]; }); tc.total += tot; }
+        var sz = $('sz-' + e.id);
+        if (sz) {
+          var inp = document.querySelector('[data-eq="' + e.id + '"][data-scan]'), nbs = inp ? Number(inp.getAttribute('data-scan')) : 0, df = tot - nbs;
+          sz.innerHTML = !saisi ? '' : df >= 0 ? '<span class="muted">' + (df ? 'dont ' + df + ' sans QR ou pas encore scannés' : 'Égal au stock scanné ✔') + '</span>'
+            : '<b style="color:var(--warn)">' + (-df) + ' sac(s) avec QR enregistrés ici n\'ont pas été comptés : recomptez, ou faites un inventaire par scan de la zone.</b>';
+        }
         var al = $('al-' + e.id);
         if (al) {
           var niv = !saisi ? '' : (e.seuil_rouge && tot < e.seuil_rouge ? 'rouge' : (e.seuil_orange && tot < e.seuil_orange ? 'orange' : ''));
@@ -3247,6 +3309,7 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
       Object.keys(ts).forEach(function (k) { if ($('ts-' + k)) $('ts-' + k).textContent = ts[k]; });
     },
     // Clôturer : enregistre ce qui est à l'écran, puis le serveur envoie le rapport (message Slack + PDF) au salon Night Shift.
+    repriseScan: function (id, nb) { var c = document.querySelector('[data-eq="' + id + '"]'); if (c) { c.value = nb; App.matTotals(); flash('Chiffre du scan repris : ' + nb, 'ok'); } },
     clotMat: function () {
       var l = lignesMat();
       if (!confirm('Clôturer l\'inventaire (matériels et sacs) de ' + moisLib(S.moisMat) + ' ? Le rapport (message + PDF) part dans le salon Slack Night Shift.')) return;
@@ -3278,14 +3341,14 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
       var tot = [0, 0, 0, 0], conso = [], sacs = [], tS = [0, 0, 0];
       d.equipements.forEach(function (e) {
         var v = d.inventaire[e.id]; if (!v) return;
-        if (e.sac) { sacs.push([d.mois, e.nom, v.en_stock, v.hors_service, '', v.total, v.par, v.commentaire]); tS[0] += v.en_stock; tS[1] += v.hors_service; tS[2] += v.total; return; }
+        if (e.sac) { var nsc = e.zone ? ((d.stockScanne || {})[e.zone] || {}).total || 0 : ''; sacs.push([d.mois, e.nom, v.total, nsc, e.zone ? v.total - nsc : '', v.total, v.par, v.commentaire]); tS[0] += v.total; tS[1] += Number(nsc) || 0; tS[2] += v.total; return; }
         if (e.consommable) { conso.push([d.mois, e.nom + ' (consommable, ' + fmtM(v.en_stock) + ')', v.en_stock, '', '', '', v.par, v.commentaire]); return; }
         lignes.push([d.mois, e.nom, v.en_stock, v.hors_service, v.en_reparation, v.total, v.par, v.commentaire]);
         tot[0] += v.en_stock; tot[1] += v.hors_service; tot[2] += v.en_reparation; tot[3] += v.total;
       });
       lignes.push([d.mois, 'TOTAL (hors consommables)'].concat(tot).concat(['', '']));
       lignes = lignes.concat(conso);
-      if (sacs.length) lignes = lignes.concat([['Mois', 'Sacs', 'Au dépôt', 'Abîmés', '', 'Total', 'Saisi par', 'Commentaire']], sacs, [[d.mois, 'TOTAL SACS', tS[0], tS[1], '', tS[2], '', '']]);
+      if (sacs.length) lignes = lignes.concat([['Mois', 'Sacs (zone)', 'Comptés', 'Stock scanné (QR)', 'Sans QR ou non scannés', 'Total', 'Saisi par', 'Commentaire']], sacs, [[d.mois, 'TOTAL SACS', tS[0], tS[1], tS[0] - tS[1], tS[2], '', '']]);
       telecharger(lignes, 'inventaire-materiel-' + d.mois + '.csv');
     },
     install: function () { if (!installEvt) return; installEvt.prompt(); installEvt.userChoice.then(function () { installEvt = null; drawInstall(); }); },
