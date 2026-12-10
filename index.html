@@ -1691,8 +1691,10 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
 <script>
 (function () {
   'use strict';
-  var VERSION = '2.5.1';
+  var VERSION = '2.5.2';
   var SITE = THEME.site;
+  // Stations proposées. Seule la station configurée (SITE) a ses données ; les autres affichent un message d'attente.
+  var STATIONS = [SITE, 'DWV7 · Bourges'];
   var COUL = COULEURS.slice();
   var ZONES_LIB = { EN_ROUTE: 'En route', STAGING: 'Staging (rolls)', DISPONIBLE: 'À disposition', NEUF: 'Neufs emballés', RETIRE: 'Retirés (abîmés)' };
   var STATUT_LIB = { A_PREPARER: 'À préparer', EN_ROUTE: 'En route', COMPLET: 'Complet', ECART: 'Écart', RETOUR_EN_COURS: 'Retour en cours' };
@@ -2061,7 +2063,10 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
   Screens.home = function () {
     setHeader('Aujourd’hui', false);
     var contexte = S.current;
-    render('<div class="card mt-overview"><div><h2>' + esc(SITE) + '</h2><p id="jourSync" class="mt-sync muted" role="status">Synchronisation en cours…</p></div>' +
+    render('<div class="card mt-overview"><div><h2 class="mt-station-titre"><label for="stationPick" class="mt-sr">Station</label><select id="stationPick" class="mt-station" onchange="App.changerStation(this)">' +
+      STATIONS.map(function (s) { return '<option value="' + esc(s) + '"' + (s === SITE ? ' selected' : '') + '>' + esc(s) + '</option>'; }).join('') + '</select></h2>' +
+      '<p id="jourSync" class="mt-sync muted" role="status">Synchronisation en cours…</p></div>' +
+      '<div id="jourRoutes" class="mt-routes-jour hidden" role="status" aria-live="polite"></div>' +
       '<div><label for="dayPick">Journée de travail</label><input type="date" id="dayPick" value="' + esc(S.date) + '" onchange="App.changeDate(this.value)"></div></div>' +
       '<div class="mt-home layout"><div class="mt-primary"><nav class="mt-actions" aria-label="Opérations de quai">' +
       '<button class="btn big" onclick="App.go(\'routes\',{mode:\'DEPART\'})">Départs</button>' +
@@ -2085,6 +2090,12 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
       var body = $('homeBody');
       if (!body || S.current !== contexte) return;
       var t = d.totaux;
+      var jr = $('jourRoutes');
+      if (jr) {
+        jr.classList.remove('hidden');
+        jr.classList.toggle('vide', !t.routes);
+        jr.innerHTML = t.routes ? '<b>' + t.routes + '</b><span>routes au plan du jour</span>' : '<span>Plan du jour non importé</span>';
+      }
       var ouverts = d.routes.filter(function (r) { return r.nbDepart > 0 && !r.retourFini; }).length;
       body.outerHTML = (d.alertes || []).map(alerteHtml).join('') + '<div class="mt-metrics">' +
         carteKpi(ouverts, 'Retours ouverts', 'App.go(\'routes\',{mode:\'RETOUR\',ouverts:true})') +
@@ -3041,6 +3052,12 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
       api('changePin', { nouveauPin: a }).then(function (r) { if (r && r.token) LS.setItem('sacs_token', r.token); flash('Code enregistré'); go('home', {}, true); synchroniser(); }).catch(showError);
     },
     logout: function () { S.dernierAccuse = null; LS.removeItem('sacs_token'); LS.removeItem('sacs_user'); S.user = null; S.stack = []; S.current = null; go(apiUrl || demo ? 'login' : 'config', {}, true); },
+    changerStation: function (sel) {
+      // Aucune donnée n'est lue ni modifiée : on revient sur la station configurée.
+      if (sel.value === SITE) return;
+      sel.value = SITE;
+      flash('DWV7 · Bourges : reviens dans quelques semaines, Hedi est en train de construire 🚧', 'alerte');
+    },
     changeDate: function (v) { if (v) { S.date = v; go('home', {}, true); } },
     filterRoutes: function () {
       if (!$('routeVague') || !S.day) return;

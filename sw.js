@@ -1,7 +1,7 @@
 /* Service worker : permet l'installation sur l'écran d'accueil et l'ouverture de l'app sans réseau.
    La page est toujours rechargée depuis le serveur quand le réseau est là (mises à jour immédiates).
    Les échanges avec Google (données) ne sont jamais mis en cache. */
-var CACHE = 'sacs-2.5.1';
+var CACHE = 'sacs-2.5.2';
 var FICHIERS = ['./', './index.html', './manifest.webmanifest', './icon-192.png', './icon-512.png', './icon-maskable-512.png', './theme-mytendron.css', './logo/logo-mytendron.svg', './logo/logo-mytendron-dark.svg', './logo/icon-mytendron.svg', './apple-touch-icon.png', './html5-qrcode.min.js', './qrcode-generator.js', './montserrat-400.woff2', './montserrat-600.woff2', './montserrat-700.woff2'];
 self.addEventListener('install', function (e) {
   e.waitUntil(caches.open(CACHE).then(function (c) { return c.addAll(FICHIERS); }).then(function () { return self.skipWaiting(); }));

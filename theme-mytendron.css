@@ -387,3 +387,39 @@ textarea:focus-visible, summary:focus-visible, [tabindex]:focus-visible {
     transition: none !important;
   }
 }
+
+/* v2.5.2 : choix de la station et nombre de routes du jour. */
+@media screen {
+  .mt-sr { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .mt-station-titre { margin: 0 0 7px; }
+  .mt-overview select.mt-station {
+    min-height: 0;
+    width: auto;
+    max-width: 100%;
+    padding: 2px 34px 2px 2px;
+    border: 0;
+    border-radius: 10px;
+    background: transparent url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 8'%3E%3Cpath d='M1 1l5 5 5-5' fill='none' stroke='%23a8451c' stroke-width='2'/%3E%3C/svg%3E") no-repeat right 6px center / 16px 11px;
+    color: var(--ink);
+    font: inherit;
+    font-size: clamp(27px, 5vw, 38px);
+    font-weight: 700;
+    letter-spacing: -.025em;
+    appearance: none;
+    -webkit-appearance: none;
+    cursor: pointer;
+  }
+  .mt-routes-jour {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    padding: 10px 18px;
+    border-radius: 16px;
+    background: var(--mt-accent-fill);
+    color: var(--mt-warm);
+  }
+  .mt-routes-jour b { font-size: clamp(34px, 6vw, 52px); line-height: 1; font-variant-numeric: tabular-nums; }
+  .mt-routes-jour span { font-weight: 700; font-size: clamp(15px, 2vw, 18px); }
+  .mt-routes-jour.vide { background: var(--mt-fill); color: var(--muted); }
+  body.night:not(.soleil) .mt-routes-jour:not(.vide) { color: var(--accent); }
+}
