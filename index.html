@@ -95,6 +95,11 @@ var THEME = {
   .btn.yardbtn { background:#1f3b57; }
   .ytuile .ynom { font-size:12px; color:var(--ink); max-width:100%; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
   .ytuile.ydep { border-color:var(--warn); border-width:3px; box-shadow:0 0 0 2px #fff1e0 inset; }
+  .ydepart { display:flex; align-items:center; gap:8px; margin-top:8px; flex-wrap:wrap; } .ydepart label { margin:0; font-weight:600; }
+  .ydepart input { width:auto; min-width:110px; font-size:16px; padding:6px 8px; } .ydepart .btn.small { width:auto; }
+  .mdgrille { display:grid; grid-template-columns:repeat(auto-fit,minmax(96px,1fr)); gap:4px 10px; margin:8px 0; font-size:13px; color:var(--muted); }
+  .mdgrille b { display:block; font-size:17px; color:var(--ink); } .mdissue { font-weight:600; margin:6px 0; }
+  .mdvague textarea, .mdvague input:not([type=time]) { width:100%; font-size:16px; }
   .ytuile .yorig { font-size:11px; color:var(--warn); font-weight:700; } .ytuile .yapres { font-size:11px; color:var(--info); font-weight:700; }
   .y-dep { background:#fff1e0; color:var(--warn); }
   @media (min-width: 900px) { .ytuiles { grid-template-columns:repeat(6,1fr); } }
@@ -231,6 +236,64 @@ var TABLES = {
 };
 // Signalements proposés au Yard (liste modifiable par un responsable).
 var YARD_CATEGORIES = ['EPI : gilet', 'EPI : chaussures de sécurité', 'Retard', 'Véhicule', 'Autre'];
+
+// ------------------------------------------------------------ Yard : retards Loading et Midday (communs serveur + page)
+// Une route est en retard si elle arrive en Waiting après l'heure de Loading prévue de sa vague ET après le GO
+// (arrivée avant le GO, même à la dernière minute = à l'heure). Le retard est compté depuis l'heure de Loading prévue.
+var MIDDAY_DUREE_LOADING = 20;   // Wave Out plan = Wave in plan + 20 min (comme le fichier Midday)
+function yardMin(h) { var m = String(h == null ? '' : h).match(/^(\d{1,2})[:hH.](\d{2})/); return m ? Number(m[1]) * 60 + Number(m[2]) : null; }
+function yardHeure(min) { if (min === null || min === undefined || isNaN(min)) return ''; min = ((min % 1440) + 1440) % 1440; return Math.floor(min / 60) + ':' + ('0' + (min % 60)).slice(-2); }
+function yardRetardsLoading(g) {
+  var prevu = yardMin(g.loading), go = g.go ? yardMin(g.go.heure) : null;
+  var limite = prevu === null ? go : go === null ? prevu : Math.max(prevu, go), base = prevu !== null ? prevu : go;
+  g.retardGo = go !== null && prevu !== null ? Math.max(0, go - prevu) : 0;
+  g.routes.forEach(function (r) {
+    var a = r.etat === 'ARRIVEE' ? yardMin(r.heure) : null;
+    r.retard = a !== null && limite !== null && a > limite ? a - base : 0;
+  });
+  return g;
+}
+function yardCourt(route) { return String(route || '').replace(/^[A-Z]+_(?=[A-Z]*\d)/, ''); }
+function yardEstVague(nom) { return /^vague\s*\d+/i.test(String(nom || '').trim()); }
+// Tableau Midday calculé à partir de l'état Yard du jour (mêmes chiffres dans l'écran, l'Excel et Slack).
+function calculerMidday(y) {
+  var lignes = [], autres = { routes: 0, onTime: 0, late: 0, groupes: [] }, sortantes = {};
+  y.vagues.forEach(function (g) { g.routes.forEach(function (r) { if (r.origine && r.origine !== 'ajoutée') (sortantes[r.origine] = sortantes[r.origine] || []).push({ route: r.route, vers: g.vague }); }); });
+  y.vagues.forEach(function (g) {
+    yardRetardsLoading(g);
+    var arrivees = g.routes.filter(function (r) { return r.etat === 'ARRIVEE'; });
+    var enRetard = arrivees.filter(function (r) { return r.retard > 0; });
+    var absentes = g.routes.filter(function (r) { return r.etat === 'ABSENTE'; });
+    var nonPointees = g.routes.filter(function (r) { return r.etat !== 'ARRIVEE' && r.etat !== 'ABSENTE'; });
+    if (!yardEstVague(g.vague)) {
+      autres.groupes.push(g.vague); autres.routes += g.routes.length;
+      autres.late += absentes.length + enRetard.length; autres.onTime += g.routes.length - absentes.length - enRetard.length;
+      return;
+    }
+    var inPlan = yardMin(g.loading), actualIn = g.go ? yardMin(g.go.heure) : null, out = g.depart ? yardMin(g.depart.heure) : null;
+    var det = absentes.map(function (r) { return yardCourt(r.route) + ' manquante'; })
+      .concat(nonPointees.map(function (r) { return yardCourt(r.route) + ' non pointée'; }))
+      .concat(g.routes.filter(function (r) { return r.origine; }).map(function (r) { return yardCourt(r.route) + ' en +' + (r.origine === 'ajoutée' ? ' (ajoutée)' : ' (de ' + r.origine + ')'); }))
+      .concat((sortantes[g.vague] || []).map(function (x) { return yardCourt(x.route) + ' partie en ' + x.vers; }))
+      .concat((y.retirees || []).filter(function (x) { return x.vague === g.vague; }).map(function (x) { return yardCourt(x.route) + ' retirée'; }));
+    var complete = !absentes.length && !nonPointees.length;
+    var auto = enRetard.map(function (r) { return yardCourt(r.route) + ' retard Loading +' + r.retard + ' min'; })
+      .concat((y.signalements || []).filter(function (x) { return x.vague === g.vague; }).map(function (x) { return (x.route ? yardCourt(x.route) + ' ' : '') + x.categorie + (x.commentaire ? ' (' + x.commentaire + ')' : ''); }));
+    var notes = g.midday || {};
+    lignes.push({
+      vague: g.vague, wave: 'Wave ' + (String(g.vague).match(/\d+/) || [''])[0],
+      inPlan: yardHeure(inPlan), actualIn: yardHeure(actualIn), outPlan: inPlan === null ? '' : yardHeure(inPlan + MIDDAY_DUREE_LOADING), actualOut: yardHeure(out),
+      lat: out !== null && actualIn !== null ? out - actualIn : null, retardGo: g.retardGo,
+      onTime: arrivees.length - enRetard.length, late: absentes.length + enRetard.length,
+      issues: (complete ? 'Vague complète' : 'Vague incomplète') + (det.length ? ' : ' + det.join(', ') : ''),
+      risquesAuto: auto.join('\n'), risques: notes.risques !== undefined ? notes.risques : auto.join('\n'),
+      why: notes.why || '', action: notes.action || '', notesSaisies: notes.risques !== undefined || !!notes.why || !!notes.action
+    });
+  });
+  var onTime = autres.onTime, late = autres.late;
+  lignes.forEach(function (l) { onTime += l.onTime; late += l.late; });
+  return { date: y.date, lignes: lignes, autres: autres, onTime: onTime, late: late, otd: onTime + late ? onTime / (onTime + late) : null };
+}
 
 var EQUIPEMENTS_INITIAUX = ['TC', 'Avery Scan', 'Finger', 'Étiquette Avery', 'PC', 'Téléphone pro', 'Roll',
   'Roll oversize', 'Stow buffer', 'Roll PB Solv'];
@@ -1353,10 +1416,10 @@ function createCore(store, opts) {
     store.read('Routes').filter(function (r) { return s(r.date) === date; }).forEach(function (r) {
       var v = s(r.vague) || 'Sans vague', c = chg[s(r.route)] || {};
       if (c.retiree) { retirees.push({ route: s(r.route), vague: v, dsp: s(r.dsp), chauffeur: s(r.chauffeur), id: c.retiree.id, heure: heureParis(c.retiree.h), par: c.retiree.par }); return; }
-      var g = parVague[v] = parVague[v] || { vague: v, waiting: s(r.arrivee_waiting), loading: s(r.arrivee_loading), routes: [], complete: null, go: null };
+      var g = parVague[v] = parVague[v] || { vague: v, waiting: s(r.arrivee_waiting), loading: s(r.arrivee_loading), routes: [], complete: null, go: null, depart: null, midday: null };
       var e = etats[s(r.route)] || {}, arr = e.etat === 'ARRIVEE' ? heureParis(e.h) : '';
       g.routes.push({ route: s(r.route), dsp: s(r.dsp), chauffeur: s(r.chauffeur), etat: e.etat || 'ATTENDUE', h: e.h || '', heure: arr, par: e.par || '',
-        retard: arr ? retardMin(s(r.arrivee_waiting), arr) : 0,
+        retardWaiting: arr ? retardMin(s(r.arrivee_waiting), arr) : 0, retard: 0,
         origine: c.ajoutee ? 'ajoutée' : c.initiale && c.initiale !== v ? c.initiale : '' });
     });
     var signalements = [];
@@ -1366,11 +1429,14 @@ function createCore(store, opts) {
         categorie: s(e.valeur), commentaire: s(e.commentaire), par: s(e.par) });
       else if (g && t === 'VAGUE_COMPLETE') g.complete = { id: s(e.id), h: s(e.horodatage), heure: heureParis(e.horodatage), par: s(e.par), valeur: s(e.valeur), motif: s(e.commentaire) };
       else if (g && t === 'GO_LOADING') g.go = { id: s(e.id), h: s(e.horodatage), heure: heureParis(e.horodatage), par: s(e.par) };
+      else if (g && t === 'DEPART_REEL') g.depart = s(e.valeur) ? { id: s(e.id), heure: s(e.valeur), par: s(e.par) } : null;
+      else if (g && t === 'MIDDAY') { try { g.midday = JSON.parse(s(e.valeur)); } catch (x) { g.midday = null; } }
     });
     var vagues = Object.keys(parVague).map(function (k) {
       var g = parVague[k];
       g.routes.sort(function (a, b) { return triNaturel(a.route, b.route); });
       if (g.go) g.routes.forEach(function (r) { if (r.h && r.h > g.go.h) r.apresGo = true; });
+      yardRetardsLoading(g);
       g.attendues = g.routes.length;
       g.arrivees = g.routes.filter(function (r) { return r.etat === 'ARRIVEE'; }).length;
       g.absentes = g.routes.filter(function (r) { return r.etat === 'ABSENTE'; }).length;
@@ -1417,8 +1483,21 @@ function createCore(store, opts) {
     if (['ARRIVEE', 'ABSENTE', 'ATTENDUE'].indexOf(etat) < 0) throw err('Pointage inconnu.');
     var r = routeDuJour(date, route);
     if (dejaRecuYard(date, envoi)) return { dejaRecu: true };
+    var avant = etat === 'ARRIVEE' ? evenementsYard(date) : [];
     ajouterYard([{ date: date, vague: s(r.vague) || 'Sans vague', route: route, type: etat, valeur: '', commentaire: '', par: me.identifiant }], envoi);
-    return { ok: true };
+    var slack = false;
+    if (etat === 'ARRIVEE') try { slack = alerteApresGo(date, route, avant); } catch (e) { slack = false; }
+    return { ok: true, slack: slack };
+  }
+  // Route arrivée en Waiting après le GO de sa vague et après l'heure de Loading prévue : alerte tout de suite dans le salon AM
+  // (une seule fois par route : pas de 2e message si le pointage est retiré puis refait).
+  function alerteApresGo(date, route, avant) {
+    var y = etatYard(date), g = null, r = null;
+    y.vagues.forEach(function (x) { x.routes.forEach(function (z) { if (z.route === route) { g = x; r = z; } }); });
+    if (!g || !g.go || !r || !(r.retard > 0) || !r.apresGo) return false;
+    if (avant.some(function (e) { return s(e.route) === route && s(e.type) === 'ARRIVEE' && s(e.horodatage) > g.go.h; })) return false;
+    return envoyerSlackAm(':alarm_clock: *' + route + '* (' + r.dsp + nomDa(r) + ') arrivée en Waiting à ' + r.heure + ', après le GO de la ' + g.vague +
+      ' (' + (g.loading ? 'Loading prévu ' + g.loading + (g.go.heure !== g.loading ? ', GO ' + g.go.heure : '') : 'GO ' + g.go.heure) + ') · *retard Loading +' + r.retard + ' min*');
   }
   function yardSignaler(req) {
     var me = auth(req), date = checkDate(req.date), envoi = numEnvoi(req), route = s(req.route) ? normRoute(req.route) : '';
@@ -1440,6 +1519,10 @@ function createCore(store, opts) {
     var g = etatYard(date).vagues.filter(function (x) { return x.vague === vague; })[0];
     if (!g) throw err('Vague inconnue : ' + vague);
     if (action === 'GO' && g.go) return { ok: true, deja: true };
+    // Déjà validée (2e téléphone, double toucher) : rien n'est enregistré ni envoyé tant que rien n'a changé.
+    if (action === 'COMPLETE' && g.complete && (g.go || g.complete.valeur === g.arrivees + '/' + g.attendues))
+      return { ok: true, deja: true, dejaValidee: { vague: vague, par: nomCompte(g.complete.par), heure: g.complete.heure } };
+    var revalidee = action === 'COMPLETE' && !!g.complete;
     var lignes = [], motif = s(req.motif).slice(0, 300);
     var manquantes = g.routes.filter(function (r) { return r.etat !== 'ARRIVEE'; }).map(function (r) { return r.route; });
     if (!g.complete || action === 'COMPLETE') lignes.push({ date: date, vague: vague, route: '', type: 'VAGUE_COMPLETE', valeur: g.arrivees + '/' + g.attendues,
@@ -1450,7 +1533,8 @@ function createCore(store, opts) {
     var slack = false;
     try {
       var apres = etatYard(date), gg = apres.vagues.filter(function (x) { return x.vague === vague; })[0];
-      slack = envoyerSlackAm(action === 'GO' ? messageGo(apres, gg, me, !g.complete) : messageComplete(apres, gg, me));
+      var texte = action === 'GO' ? messageGo(apres, gg, me) : messageComplete(apres, gg, me, revalidee);
+      slack = !!texte && envoyerSlackAm(texte);
     } catch (e) { slack = false; }
     return { ok: true, slack: slack };
   }
@@ -1490,6 +1574,10 @@ function createCore(store, opts) {
     return { ok: true };
   }
   function envoyerSlackAm(texte) { return !!(opts.slack && (opts.slack.get('AM') || opts.slack.get()) && opts.slack.envoyer(texte, 'AM')); }
+  function nomCompte(id) {
+    var u = store.read('Utilisateurs').filter(function (x) { return s(x.identifiant) === s(id); })[0];
+    return u && s(u.nom) ? s(u.nom) : s(id);
+  }
   function nomDa(r) { return r.chauffeur ? ', ' + r.chauffeur : ''; }
   function lignesManquantes(g) {
     var l = [];
@@ -1499,34 +1587,44 @@ function createCore(store, opts) {
     });
     return l;
   }
-  function lignesChangements(g) {
-    return g.routes.filter(function (r) { return r.origine; }).map(function (r) {
+  // Routes arrivées dans la vague (venues d'une autre vague, ajoutées) et routes parties dans une autre vague.
+  function lignesChangements(g, y) {
+    var l = g.routes.filter(function (r) { return r.origine; }).map(function (r) {
       return '↪ ' + r.route + ' (' + r.dsp + nomDa(r) + ') : ' + (r.origine === 'ajoutée' ? 'ajoutée par le Yard' : 'venue de ' + r.origine);
     });
-  }
-  function detailsVague(y, g, l) {
-    l = l.concat(lignesManquantes(g), lignesChangements(g));
-    if (g.complete && g.complete.motif) l.push('Motif : ' + g.complete.motif);
-    var ret = g.routes.filter(function (r) { return r.retard >= 5; });
-    if (ret.length) l.push(':hourglass: Retards : ' + ret.map(function (r) { return r.route + ' +' + r.retard + ' min'; }).join(', '));
-    var sig = y.signalements.filter(function (x) { return x.vague === g.vague; });
-    if (sig.length) l.push(':memo: Signalements : ' + sig.map(function (x) { return (x.route || 'vague') + ' ' + x.categorie + (x.commentaire ? ' (' + x.commentaire + ')' : ''); }).join(' · '));
+    if (y) y.vagues.forEach(function (x) {
+      if (x === g) return;
+      x.routes.forEach(function (r) { if (r.origine === g.vague) l.push('↪ ' + r.route + ' (' + r.dsp + nomDa(r) + ') : partie en ' + x.vague); });
+    });
     return l;
   }
-  // Message à « Vague complète » : complète, ou validée avec les routes manquantes.
-  function messageComplete(y, g, me) {
-    var ok = g.arrivees === g.attendues;
-    return detailsVague(y, g, [(ok ? ':white_check_mark: *' + g.vague + ' complète*' : ':warning: *' + g.vague + ' validée : ' + (g.attendues - g.arrivees) + ' route(s) manquante(s)*') +
-      ' · ' + (g.complete ? g.complete.heure : '') + ' · par ' + me.nom, g.arrivees + '/' + g.attendues + ' routes en Waiting']).join('\n');
+  function ligneRetardsLoading(g) {
+    var ret = g.routes.filter(function (r) { return r.retard > 0; });
+    return ret.length ? [':alarm_clock: Retard Loading : ' + ret.map(function (r) { return r.route + ' +' + r.retard + ' min'; }).join(', ')] : [];
   }
-  // Message au GO : « Vague X entre en Loading » (avec le détail si la vague n'avait pas été validée avant).
-  function messageGo(y, g, me, sansValidation) {
-    var tete = ':truck: *' + g.vague + ' entre en Loading* · ' + (g.go ? g.go.heure : '') + (g.loading ? ' (prévu ' + g.loading + ')' : '') + ' · par ' + me.nom;
-    var l = [tete, g.arrivees + '/' + g.attendues + ' routes en Waiting'];
-    var apres = g.routes.filter(function (r) { return g.complete && r.h && r.h > g.complete.h; });
-    if (sansValidation) return detailsVague(y, g, l).join('\n');
-    if (apres.length) l.push('Depuis la validation : ' + apres.map(function (r) { return r.route + ' ' + (r.etat === 'ARRIVEE' ? 'arrivée' : 'absente'); }).join(', '));
+  function lignesSignalements(y, g) {
+    var sig = y.signalements.filter(function (x) { return x.vague === g.vague; });
+    return sig.length ? [':memo: Signalements : ' + sig.map(function (x) { return (x.route || 'vague') + ' ' + x.categorie + (x.commentaire ? ' (' + x.commentaire + ')' : ''); }).join(' · ')] : [];
+  }
+  function ligneComplete(g) {
+    return g.arrivees === g.attendues ? ':white_check_mark: Vague complète · ' + g.arrivees + '/' + g.attendues + ' routes'
+      : ':warning: Vague incomplète · ' + g.arrivees + '/' + g.attendues + ' routes · ' + (g.attendues - g.arrivees) + ' manquante(s)';
+  }
+  // Validation du Waiting : message seulement si la vague est incomplète (la vague complète est annoncée au GO).
+  function messageComplete(y, g, me, revalidee) {
+    if (g.arrivees === g.attendues) return '';
+    var l = [':warning: *' + g.vague + (revalidee ? ' revalidée' : ' validée') + ' incomplète* : ' + g.arrivees + '/' + g.attendues + ' routes · ' + (g.complete ? g.complete.heure : '') + ' · par ' + me.nom];
+    l = l.concat(lignesManquantes(g), lignesChangements(g, y));
+    if (g.complete && g.complete.motif) l.push('Motif : ' + g.complete.motif);
     return l.join('\n');
+  }
+  // Au GO : un seul message complet par vague (Loading à l'heure ou non, complète ou non, manquantes, changements, retards Loading, signalements).
+  function messageGo(y, g, me) {
+    var l = [':truck: *' + g.vague + ' entre en Loading* · ' + (g.go ? g.go.heure : '') +
+      (g.loading ? ' (prévu ' + g.loading + (g.retardGo ? ', *+' + g.retardGo + ' min*' : ', à l\'heure') + ')' : '') + ' · par ' + me.nom, ligneComplete(g)];
+    l = l.concat(lignesManquantes(g), lignesChangements(g, y));
+    if (g.complete && g.complete.motif) l.push('Motif : ' + g.complete.motif);
+    return l.concat(ligneRetardsLoading(g), lignesSignalements(y, g)).join('\n');
   }
   function messageRecapYard(y) {
     var l = ['*Récap Yard du ' + y.date.split('-').reverse().join('/') + '*'];
@@ -1534,18 +1632,77 @@ function createCore(store, opts) {
     y.vagues.forEach(function (g) {
       tot += g.attendues; arr += g.arrivees; abs += g.absentes;
       l.push((g.go ? ':white_check_mark: ' : ':hourglass: ') + g.vague + ' : ' + g.arrivees + '/' + g.attendues +
-        (g.go ? ' · GO ' + g.go.heure + (g.loading ? ' (prévu ' + g.loading + ', ' + (retardMin(g.loading, g.go.heure) ? '+' + retardMin(g.loading, g.go.heure) + ' min' : 'à l\'heure') + ')' : '') : ' · pas de GO'));
+        (g.go ? ' · GO ' + g.go.heure + (g.loading ? ' (prévu ' + g.loading + ', ' + (g.retardGo ? '+' + g.retardGo + ' min' : 'à l\'heure') + ')' : '') : ' · pas de GO') +
+        (g.depart ? ' · départ ' + g.depart.heure : ''));
       lignesManquantes(g).concat(lignesChangements(g)).forEach(function (x) { l.push('   ' + x); });
     });
     l.splice(1, 0, arr + '/' + tot + ' routes en Waiting · ' + abs + ' absente(s)');
-    var ret = []; y.vagues.forEach(function (g) { g.routes.forEach(function (r) { if (r.retard >= 5) ret.push(r.route + ' +' + r.retard + ' min'); }); });
-    if (ret.length) l.push(':hourglass: Retards : ' + ret.join(', '));
+    var ret = []; y.vagues.forEach(function (g) { g.routes.forEach(function (r) { if (r.retard > 0) ret.push(r.route + ' +' + r.retard + ' min'); }); });
+    if (ret.length) l.push(':alarm_clock: Retard Loading : ' + ret.join(', '));
     if (y.retirees.length) l.push(':x: Retirées par le Yard : ' + y.retirees.map(function (r) { return r.route + ' (' + r.vague + ')'; }).join(', '));
     if (y.signalements.length) {
       l.push(':memo: *Signalements (' + y.signalements.length + ')*');
       y.signalements.forEach(function (x) { l.push('• ' + x.heure + ' ' + (x.route || x.vague) + ' : ' + x.categorie + (x.commentaire ? ' (' + x.commentaire + ')' : '') + ' · ' + x.par); });
     }
     return l.join('\n');
+  }
+  function messageMidday(m) {
+    var pct = m.otd === null ? '–' : (Math.round(m.otd * 1000) / 10).toString().replace('.', ',') + ' %';
+    var l = [':bar_chart: *Midday du ' + m.date.split('-').reverse().join('/') + '* · OTD ' + pct + ' (' + m.onTime + ' à l\'heure · ' + m.late + ' en retard)'];
+    m.lignes.forEach(function (x) {
+      l.push('*' + x.wave + '* · In ' + (x.actualIn || '–') + ' (plan ' + (x.inPlan || '–') + (x.retardGo ? ', +' + x.retardGo + ' min' : '') + ') · Out ' + (x.actualOut || '–') +
+        ' · ' + x.onTime + ' à l\'heure / ' + x.late + ' en retard · ' + x.issues);
+      if (x.risques) l.push('   :warning: ' + x.risques.split('\n').join(' · '));
+      if (x.why) l.push('   Why : ' + x.why.split('\n').join(' · '));
+      if (x.action) l.push('   :arrow_right: ' + x.action);
+    });
+    if (m.autres.routes) l.push('*Autres routes* (' + m.autres.groupes.join(', ') + ') : ' + m.autres.onTime + ' à l\'heure' + (m.autres.late ? ' / ' + m.autres.late + ' en retard' : ''));
+    return l.join('\n');
+  }
+  function vagueDuJour(date, vague) {
+    var y = etatYard(date), g = y.vagues.filter(function (x) { return x.vague === vague; })[0];
+    if (!g) throw err('Vague inconnue : ' + vague);
+    return { y: y, g: g };
+  }
+  // Heure de départ réelle d'une vague (Actual Out du Midday), après le GO. Vide = effacée.
+  function yardDepart(req) {
+    var me = auth(req), date = checkDate(req.date), vague = s(req.vague), envoi = numEnvoi(req), h = s(req.depart);
+    if (!peutGo(me)) throw err('Réservé au Yard et aux managers.');
+    if (h) {
+      var m = h.match(/^(\d{1,2})[:hH.](\d{2})$/);
+      if (!m || Number(m[1]) > 23 || Number(m[2]) > 59) throw err('Heure de départ invalide (ex. 10:13).');
+      h = Number(m[1]) + ':' + m[2];
+    }
+    if (dejaRecuYard(date, envoi)) return { dejaRecu: true };
+    var g = vagueDuJour(date, vague).g;
+    if (!g.go) throw err('Donnez d\'abord le GO Loading de la ' + vague + '.');
+    if (h && minutesDe(h) < minutesDe(g.go.heure)) throw err('Le départ (' + h + ') est avant le GO Loading (' + g.go.heure + ').');
+    ajouterYard([{ date: date, vague: vague, route: '', type: 'DEPART_REEL', valeur: h, commentaire: '', par: me.identifiant }], envoi);
+    trace(me, 'Yard : départ réel', date, '', { vague: vague, depart: h });
+    return { ok: true };
+  }
+  // Notes du Midday par vague (Risques OTD, Why, Action Plan).
+  function yardMidday(req) {
+    var me = auth(req), date = checkDate(req.date), vague = s(req.vague), envoi = numEnvoi(req);
+    if (!peutGo(me)) throw err('Réservé au Yard et aux managers.');
+    if (dejaRecuYard(date, envoi)) return { dejaRecu: true };
+    vagueDuJour(date, vague);
+    var notes = { risques: s(req.risques).slice(0, 600), why: s(req.why).slice(0, 600), action: s(req.plan).slice(0, 400) };
+    ajouterYard([{ date: date, vague: vague, route: '', type: 'MIDDAY', valeur: JSON.stringify(notes), commentaire: '', par: me.identifiant }], envoi);
+    trace(me, 'Yard : notes Midday', date, '', { vague: vague });
+    return { ok: true };
+  }
+  function getMidday(req) {
+    auth(req);
+    return calculerMidday(etatYard(checkDate(req.date)));
+  }
+  function yardMiddaySlack(req) {
+    var me = auth(req), date = checkDate(req.date);
+    if (!peutGo(me)) throw err('Réservé au Yard et aux managers.');
+    if (!opts.slack || !(opts.slack.get('AM') || opts.slack.get())) throw err('Aucun lien Slack configuré (Utilisateurs → Slack).');
+    if (!envoyerSlackAm(messageMidday(calculerMidday(etatYard(date))))) throw err('Slack a refusé le message : vérifiez le lien.');
+    trace(me, 'Yard : Midday envoyé sur Slack', date, '', '');
+    return { ok: true };
   }
   function yardRecapSlack(req) {
     var me = auth(req), date = checkDate(req.date);
@@ -1593,12 +1750,13 @@ function createCore(store, opts) {
     getJournal: getJournal, getSlack: getSlack, setSlack: setSlack, testSlack: testSlack, cloturer: cloturer, getRapport: getRapport, getStats: getStats, getRefacturation: getRefacturation,
     validerFacturation: validerFacturation, mouvementStock: mouvementStock, importerSacs: importerSacs, getStock: getStock, listQr: listQr,
     marquerQrRemplace: marquerQrRemplace, saveInventaire: saveInventaire, getMateriel: getMateriel, saveInventaireMateriel: saveInventaireMateriel, saveEquipement: saveEquipement, cloturerInventaireMateriel: cloturerInventaireMateriel,
-    getYard: getYard, yardPointer: yardPointer, yardSignaler: yardSignaler, yardVague: yardVague, yardRoute: yardRoute, yardRecapSlack: yardRecapSlack, annulerYard: annulerYard, setYardCategories: setYardCategories
+    getYard: getYard, yardPointer: yardPointer, yardSignaler: yardSignaler, yardVague: yardVague, yardRoute: yardRoute, yardRecapSlack: yardRecapSlack, annulerYard: annulerYard, setYardCategories: setYardCategories,
+    yardDepart: yardDepart, yardMidday: yardMidday, getMidday: getMidday, yardMiddaySlack: yardMiddaySlack
   };
   var ecritures = { changePin: 1, importPlan: 1, saveRoute: 1, deleteRoute: 1, setBagsSupp: 1,
     saveMouvements: 1, annulerMouvement: 1, corrigerComptage: 1, setRetourFini: 1, deconnecterPartout: 1, mouvementStock: 1, importerSacs: 1,
     marquerQrRemplace: 1, saveInventaire: 1, setSlack: 1, cloturer: 1, validerFacturation: 1, saveUser: 1, saveInventaireMateriel: 1, saveEquipement: 1, cloturerInventaireMateriel: 1,
-    yardPointer: 1, yardSignaler: 1, yardVague: 1, yardRoute: 1, yardRecapSlack: 1, annulerYard: 1, setYardCategories: 1 };
+    yardPointer: 1, yardSignaler: 1, yardVague: 1, yardRoute: 1, yardRecapSlack: 1, annulerYard: 1, setYardCategories: 1, yardDepart: 1, yardMidday: 1, yardMiddaySlack: 1 };
 
   return {
     handle: function (req, withLock) {
@@ -1624,7 +1782,7 @@ function createCore(store, opts) {
   };
 }
 
-if (typeof module !== 'undefined') module.exports = { createCore: createCore, TABLES: TABLES, YARD_CATEGORIES: YARD_CATEGORIES, COULEURS: COULEURS, couleurDuQr: couleurDuQr, EQUIPEMENTS_INITIAUX: EQUIPEMENTS_INITIAUX,
+if (typeof module !== 'undefined') module.exports = { createCore: createCore, calculerMidday: calculerMidday, yardRetardsLoading: yardRetardsLoading, TABLES: TABLES, YARD_CATEGORIES: YARD_CATEGORIES, COULEURS: COULEURS, couleurDuQr: couleurDuQr, EQUIPEMENTS_INITIAUX: EQUIPEMENTS_INITIAUX,
   equipementInitial: equipementInitial, migrerEquipements: migrerEquipements };
 </script>
 <script>/* Lecture du plan de vagues (Excel/CSV) déjà converti en tableau de lignes (SheetJS sheet_to_json header:1). */
@@ -1695,7 +1853,7 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
 <script>
 (function () {
   'use strict';
-  var VERSION = '2.5.6';
+  var VERSION = '2.6.0';
   var SITE = THEME.site;
   // Stations proposées. Seule la station configurée (SITE) a ses données ; les autres affichent un message d'attente.
   var STATIONS = [SITE, 'DWV7 · Bourges'];
@@ -2018,6 +2176,7 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
       S.derniereEcriture = Date.now();
       confirmerDansJour(op);
       if (/^yard/.test(op.action)) apresEnvoiYard();
+      if (res && res.dejaValidee) flash(res.dejaValidee.vague + ' déjà validée par ' + res.dejaValidee.par + ' à ' + res.dejaValidee.heure + ' : rien n\'a été renvoyé', 'warn');
       if (res && res.dejaSortis && res.dejaSortis.length) {
         flash(res.dejaSortis.length + ' sac(s) déjà sorti(s) sur une autre route : ' + res.dejaSortis.map(function (d) { return d.qr + ' (' + d.route + ')'; }).join(', '), 'alerte');
         bip('alerte');
@@ -2893,6 +3052,7 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
     g.absentes = g.routes.filter(function (r) { return r.etat === 'ABSENTE'; }).length;
     g.restantes = g.attendues - g.arrivees - g.absentes;
     g.statut = g.go ? 'LOADING' : g.complete ? 'COMPLETE' : g.arrivees || g.absentes ? 'WAITING' : 'A_VENIR';
+    yardRetardsLoading(g);   // retard = arrivée après le Loading prévu et après le GO (même règle que le serveur)
   }
   // Applique au tableau Yard ce qui attend encore dans la file d'envoi.
   function appliquerYard(y, op) {
@@ -2902,7 +3062,7 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
       g.routes.forEach(function (r) {
         if (r.route !== p.route) return;
         r.etat = p.etat; r.heure = p.etat === 'ARRIVEE' ? (p.heure || heureNow()) : ''; r.enAttente = true;
-        var a = minutesH(g.waiting), b = minutesH(r.heure); r.retard = a !== null && b !== null ? Math.max(0, b - a) : 0;
+        if (g.go && p.etat === 'ARRIVEE') r.apresGo = true;
       });
       recalcVague(g);
     });
@@ -2915,6 +3075,11 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
       recalcVague(g);
     });
     if (op.action === 'yardRoute') deplacerRouteYard(y, p);
+    if (op.action === 'yardDepart' || op.action === 'yardMidday') y.vagues.forEach(function (g) {
+      if (g.vague !== p.vague) return;
+      if (op.action === 'yardDepart') g.depart = p.depart ? { heure: p.depart, par: S.user.identifiant, enAttente: true } : null;
+      else g.midday = { risques: p.risques, why: p.why, action: p.plan, enAttente: true };
+    });
   }
   // Ajout / changement de vague / retrait d'une route, appliqué tout de suite à l'écran.
   function deplacerRouteYard(y, p) {
@@ -2966,7 +3131,7 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
   }
   // Rafraîchissement automatique toutes les 20 s (tableau de bord AM, plusieurs téléphones).
   setInterval(function () {
-    if (!S.current || document.hidden || S.yardForm) return;
+    if (!S.current || document.hidden || S.yardForm || saisieEnCours()) return;
     var ecran = S.current.screen;
     if (ecran !== 'yard' && ecran !== 'yardVague') return;
     chargerYard(true).then(function () {
@@ -2975,6 +3140,17 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
     }).catch(function () {});
   }, 20000);
 
+  // Une case est en cours de saisie (heure de départ…) : on ne redessine pas l'écran sous les doigts.
+  function saisieEnCours() { var a = document.activeElement; return !!(a && /^(INPUT|TEXTAREA)$/.test(a.tagName) && $('view').contains(a)); }
+  // Case « Départ réel » d'une vague en Loading (Actual Out du Midday) : Yard et managers ; vide = pas saisi.
+  function caseDepart(g, id) {
+    if (!g.go) return '';
+    var h = g.depart ? g.depart.heure : '';
+    if (!S.yard.peutGo) return h ? '<div class="ydepart">Départ réel <b>' + esc(h) + '</b></div>' : '';
+    var v = h ? ('0' + h).slice(-5) : '';
+    return '<div class="ydepart" onclick="event.stopPropagation()"><label for="' + id + '">Départ réel</label><input type="time" id="' + id + '" value="' + esc(v) + '">' +
+      '<button class="btn small" onclick="App.yardDepart(\'' + jsq(g.vague) + '\',\'' + id + '\')">OK</button>' + (g.depart && g.depart.enAttente ? ' ⏳' : '') + '</div>';
+  }
   Screens.yard = function () {
     setHeader('Yard · ' + frDate(S.date), true);
     render('<div id="ybody" class="muted">Chargement…</div>');
@@ -3009,7 +3185,7 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
           '<div class="row"><button type="button" class="mt-wave-open grow" onclick="App.go(\'yardVague\',{vague:\'' + jsq(g.vague) + '\'})">' + esc(g.vague) + '</button>' + pillYard(g) + '</div>' +
           '<div class="muted">Waiting ' + esc(g.waiting || '?') + ' · Loading ' + esc(g.loading || '?') + (g.go && !g.go.enAttente ? ' · <b style="color:var(--ok)">GO ' + esc(g.go.heure) + '</b>' : g.complete && !g.complete.enAttente ? ' · Waiting validée à ' + esc(g.complete.heure) : '') + '</div>' +
           '<div class="ycompte"><b>' + g.arrivees + ' / ' + g.attendues + '</b> en Waiting' + (g.absentes ? ' · <b style="color:var(--bad)">' + g.absentes + ' absente' + (g.absentes > 1 ? 's' : '') + '</b>' : '') + '</div>' +
-          (g.arrivees < g.attendues && g.statut !== 'A_VENIR' ? '<div class="ymanq">' + routesManquantes(g) + '</div>' : '') + routesChangees(g) + '</article>';
+          (g.arrivees < g.attendues && g.statut !== 'A_VENIR' ? '<div class="ymanq">' + routesManquantes(g) + '</div>' : '') + routesChangees(g) + caseDepart(g, 'dep' + y.vagues.indexOf(g)) + '</article>';
       }).join('') : '<div class="card"><b>Aucune route pour le ' + frDate(S.date) + '.</b><br><span class="muted">Importez d\'abord le plan de vagues.</span></div>') +
       (y.retirees.length ? '<h2>Routes retirées par le Yard (' + y.retirees.length + ')</h2><div class="list">' + y.retirees.map(function (x) {
         return '<div class="item"><span class="grow"><b>' + esc(x.route) + '</b>' + (x.chauffeur ? ' · ' + esc(x.chauffeur) : '') + '<br><span class="muted">' + esc(x.dsp) + ' · retirée de ' + esc(x.vague) + (x.heure ? ' à ' + esc(x.heure) : '') + (x.par ? ' · ' + esc(x.par) : '') + '</span></span></div>';
@@ -3019,6 +3195,7 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
           '<br><span class="muted">' + esc(x.heure) + ' · ' + esc(x.vague) + ' · ' + esc(x.par) + (x.enAttente ? ' · ⏳ envoi en attente' : '') + '</span></span>' +
           (x.id && (role('manager') || x.par === S.user.identifiant) ? '<button class="x" title="Annuler" onclick="App.annulerYard(\'' + jsq(x.id) + '\')">✕</button>' : '') + '</div>';
       }).join('') : '<div class="item muted">Aucun signalement.</div>') + '</div>' +
+      '<button class="btn" style="margin-top:12px" onclick="App.go(\'midday\')">Midday (fichier AM)</button>' +
       '<div class="grid2" style="margin-top:12px"><button class="btn ghost" onclick="App.exportYard()">Exporter le récap (Excel)</button>' +
       (y.peutGo && !demo ? '<button class="btn ghost" onclick="App.recapYardSlack()">Envoyer le récap sur Slack</button>' : '<span></span>') + '</div>' +
       (role('responsable') ? '<div class="card" style="margin-top:12px"><b>Liste des signalements proposés</b><p class="muted">Un par ligne (ex. EPI : casque).</p><textarea id="ycats" rows="6" style="width:100%;font-size:16px">' + esc(y.categories.join('\n')) + '</textarea>' +
@@ -3047,14 +3224,15 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
     var sig = S.yard.signalements.filter(function (x) { return x.vague === g.vague; });
     var html = '<div id="yv" style="padding-bottom:70px"><div class="card"><div class="row"><div class="grow"><div class="compteur" style="margin:0"><b>' + g.arrivees + ' / ' + g.attendues + '</b><span class="muted">en Waiting</span></div>' +
       '<span class="muted">Waiting ' + esc(g.waiting || '?') + ' · Loading ' + esc(g.loading || '?') + '</span></div>' + pillYard(g) + '</div>' +
-      (g.arrivees < g.attendues ? '<div class="ymanq" style="margin-top:8px">Manquantes : ' + routesManquantes(g) + '</div>' : '<div style="margin-top:8px;color:var(--ok);font-weight:700">Toutes les routes sont en Waiting ✔</div>') + '</div>' +
+      (g.arrivees < g.attendues ? '<div class="ymanq" style="margin-top:8px">Manquantes : ' + routesManquantes(g) + '</div>' : '<div style="margin-top:8px;color:var(--ok);font-weight:700">Toutes les routes sont en Waiting ✔</div>') +
+      (g.go ? '<div class="muted" style="margin-top:6px">GO ' + esc(g.go.heure) + (g.retardGo ? ' · <b style="color:var(--bad)">Loading +' + g.retardGo + ' min</b>' : ' · Loading à l\'heure') + '</div>' : '') + caseDepart(g, 'depv') + '</div>' +
       '<div class="tabs ymodes">' + Object.keys(modes).map(function (m) { return '<button class="' + (S.yardMode === m ? 'on' : '') + '" onclick="App.yardMode(\'' + m + '\')">' + modes[m] + '</button>'; }).join('') + '</div>' +
       '<p class="muted" style="margin:6px 0 10px">' + { ARRIVEE: 'Touchez une route quand elle arrive en Waiting (un 2e toucher annule).', ABSENTE: 'Touchez une route qui ne s\'est pas présentée (DA manquant).', SIGNALER: 'Touchez une route pour la signaler, ou « Signaler sur la vague ».', MODIFIER: 'Touchez une route pour la changer de vague ou la retirer, ou « + Route » pour en ajouter une.' }[S.yardMode] + '</p>' +
       '<div class="ytuiles">' + g.routes.map(function (r) {
         var n = sig.filter(function (x) { return x.route === r.route; }).length;
         return '<button class="ytuile y-' + r.etat + (r.origine ? ' ydep' : '') + '" onclick="App.yardTuile(\'' + jsq(r.route) + '\')"><b>' + esc(r.route) + '</b>' +
           '<span class="ynom">' + esc(r.chauffeur || '—') + '</span><span>' + esc(r.dsp) + '</span>' +
-          '<span>' + (r.etat === 'ARRIVEE' ? esc(r.heure) + (r.retard >= 5 ? ' <i>+' + r.retard + '</i>' : '') : r.etat === 'ABSENTE' ? 'Absente' : 'À pointer') + (r.enAttente ? ' ⏳' : '') + '</span>' +
+          '<span>' + (r.etat === 'ARRIVEE' ? esc(r.heure) + (r.retard > 0 ? ' <i title="Retard Loading">+' + r.retard + '</i>' : '') : r.etat === 'ABSENTE' ? 'Absente' : 'À pointer') + (r.enAttente ? ' ⏳' : '') + '</span>' +
           (r.apresGo ? '<span class="yapres">après GO</span>' : '') + (r.origine ? '<span class="yorig">' + esc(badgeOrigine(r)) + '</span>' : '') + (n ? '<em>⚠ ' + n + '</em>' : '') + '</button>';
       }).join('') + '</div>' +
       (S.yardMode === 'SIGNALER' ? '<button class="btn ghost" style="margin-top:10px" onclick="App.yardSignalForm(\'\')">Signaler sur la vague</button>' : '') +
@@ -3087,13 +3265,13 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
     var y = S.yard;
     return chargerXlsx().then(function (X) {
       var wb = X.utils.book_new();
-      var vag = [['Vague', 'Waiting prévu', 'Loading prévu', 'Routes', 'En Waiting', 'Absentes', 'Non pointées', 'Waiting validée à', 'GO Loading à', 'Retard GO (min)', 'GO donné par', 'Motif']].concat(y.vagues.map(function (g) {
+      var vag = [['Vague', 'Waiting prévu', 'Loading prévu', 'Routes', 'En Waiting', 'Absentes', 'Non pointées', 'Waiting validée à', 'GO Loading à', 'Retard GO (min)', 'GO donné par', 'Départ réel', 'Motif']].concat(y.vagues.map(function (g) {
         var rg = g.go && minutesH(g.loading) !== null ? Math.max(0, minutesH(g.go.heure) - minutesH(g.loading)) : '';
-        return [g.vague, g.waiting, g.loading, g.attendues, g.arrivees, g.absentes, g.restantes, g.complete ? g.complete.heure : '', g.go ? g.go.heure : '', rg, g.go ? g.go.par : '', g.complete ? g.complete.motif : ''];
+        return [g.vague, g.waiting, g.loading, g.attendues, g.arrivees, g.absentes, g.restantes, g.complete ? g.complete.heure : '', g.go ? g.go.heure : '', rg, g.go ? g.go.par : '', g.depart ? g.depart.heure : '', g.complete ? g.complete.motif : ''];
       }));
-      var rts = [['Vague', 'Route', 'DSP', 'DA', 'Waiting prévu', 'Arrivée réelle', 'Retard (min)', 'État', 'Pointé par', 'Changement de vague']];
-      y.vagues.forEach(function (g) { g.routes.forEach(function (r) { rts.push([g.vague, r.route, r.dsp, r.chauffeur, g.waiting, r.heure, r.retard || '', (r.etat === 'ARRIVEE' ? 'En Waiting' : r.etat === 'ABSENTE' ? 'Absente (DA manquant)' : 'Non pointée') + (r.apresGo ? ' (après GO)' : ''), r.par, badgeOrigine(r).replace('↪ ', '')]); }); });
-      (y.retirees || []).forEach(function (x) { rts.push([x.vague, x.route, x.dsp, x.chauffeur, '', '', '', 'Retirée par le Yard', x.par, '']); });
+      var rts = [['Vague', 'Route', 'DSP', 'DA', 'Waiting prévu', 'Loading prévu', 'Arrivée réelle', 'Retard Loading (min)', 'État', 'Pointé par', 'Changement de vague']];
+      y.vagues.forEach(function (g) { g.routes.forEach(function (r) { rts.push([g.vague, r.route, r.dsp, r.chauffeur, g.waiting, g.loading, r.heure, r.retard || '', (r.etat === 'ARRIVEE' ? 'En Waiting' : r.etat === 'ABSENTE' ? 'Absente (DA manquant)' : 'Non pointée') + (r.apresGo ? ' (après GO)' : ''), r.par, badgeOrigine(r).replace('↪ ', '')]); }); });
+      (y.retirees || []).forEach(function (x) { rts.push([x.vague, x.route, x.dsp, x.chauffeur, '', '', '', '', 'Retirée par le Yard', x.par, '']); });
       var sig = [['Heure', 'Vague', 'Route', 'Signalement', 'Commentaire', 'Par']].concat(y.signalements.map(function (x) { return [x.heure, x.vague, x.route, x.categorie, x.commentaire, x.par]; }));
       [['Vagues', vag], ['Routes', rts], ['Signalements', sig]].forEach(function (f) {
         var ws = X.utils.aoa_to_sheet(f[1]); ws['!cols'] = f[1][0].map(function (h) { return { wch: Math.max(10, h.length + 2) }; });
@@ -3106,16 +3284,124 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
     if (!r.yard || r.nbDepart) return '';
     return r.yard.etat === 'ABSENTE' ? ' · <b style="color:var(--bad)">absente (Yard)</b>' : ' · <b style="color:var(--ok)">en Waiting</b>';
   }
+  function redessinerYard() {
+    var e = S.current && S.current.screen;
+    if (e === 'yard') dessinerTableauYard(); else if (e === 'yardVague') dessinerVague(); else if (e === 'midday') dessinerMidday();
+  }
   // Quand la file a fini d'envoyer les pointages, l'écran Yard se recale sur le serveur (fin des ⏳).
   var yardRecalTimer = null;
   function apresEnvoiYard() {
     clearTimeout(yardRecalTimer);
     yardRecalTimer = setTimeout(function () {
-      if (!S.current || (S.current.screen !== 'yard' && S.current.screen !== 'yardVague') || S.yardForm) return;
+      if (!S.current || !/^(yard|yardVague|midday)$/.test(S.current.screen) || S.yardForm || saisieEnCours()) return;
       if (fileEnvoi().some(function (o) { return /^yard/.test(o.action) && o.etat !== 'erreur'; })) return;
       var ecran = S.current.screen;
-      chargerYard(true).then(function () { if (S.current && S.current.screen === ecran && !S.yardForm) { if (ecran === 'yard') dessinerTableauYard(); else dessinerVague(); } }).catch(function () {});
+      chargerYard(true).then(function () { if (S.current && S.current.screen === ecran && !S.yardForm && !saisieEnCours()) redessinerYard(); }).catch(function () {});
     }, 1500);
+  }
+  // ------------------------------------------------------------ Midday : fichier AM pré-rempli depuis le Yard
+  // Les chiffres viennent de calculerMidday (core.js, même calcul que le serveur) ; l'équipe ne saisit que
+  // l'heure de départ réelle, les Risques OTD, les Why et le plan d'action. Le fichier Excel reprend le modèle Midday.
+  var MIDDAY_MODELE = {"[Content_Types].xml": "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/><Override PartName=\"/xl/worksheets/sheet2.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/><Override PartName=\"/xl/theme/theme1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.theme+xml\"/><Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/><Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml\"/><Override PartName=\"/docProps/core.xml\" ContentType=\"application/vnd.openxmlformats-package.core-properties+xml\"/><Override PartName=\"/docProps/app.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.extended-properties+xml\"/></Types>", "_rels/.rels": "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties\" Target=\"docProps/app.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties\" Target=\"docProps/core.xml\"/><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>", "docProps/app.xml": "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n<Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/extended-properties\" xmlns:vt=\"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes\"><Application>Microsoft Excel</Application><DocSecurity>0</DocSecurity><ScaleCrop>false</ScaleCrop><HeadingPairs><vt:vector size=\"2\" baseType=\"variant\"><vt:variant><vt:lpstr>Worksheets</vt:lpstr></vt:variant><vt:variant><vt:i4>2</vt:i4></vt:variant></vt:vector></HeadingPairs><TitlesOfParts><vt:vector size=\"2\" baseType=\"lpstr\"><vt:lpstr>MIDDAY</vt:lpstr><vt:lpstr>DEA D-0</vt:lpstr></vt:vector></TitlesOfParts><Company>My Tendron</Company><LinksUpToDate>false</LinksUpToDate><SharedDoc>false</SharedDoc><HyperlinksChanged>false</HyperlinksChanged><AppVersion>16.0300</AppVersion></Properties>", "docProps/core.xml": "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:dcterms=\"http://purl.org/dc/terms/\" xmlns:dcmitype=\"http://purl.org/dc/dcmitype/\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><dc:creator>My Tendron Logistique</dc:creator><cp:lastModifiedBy>My Tendron Logistique</cp:lastModifiedBy><cp:lastPrinted>2026-09-24T08:58:10Z</cp:lastPrinted><dcterms:created xsi:type=\"dcterms:W3CDTF\">2022-05-03T09:21:06Z</dcterms:created><dcterms:modified xsi:type=\"dcterms:W3CDTF\">2026-12-06T08:35:45Z</dcterms:modified></cp:coreProperties>", "xl/_rels/workbook.xml.rels": "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme\" Target=\"theme/theme1.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet2.xml\"/><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/><Relationship Id=\"rId5\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings\" Target=\"sharedStrings.xml\"/><Relationship Id=\"rId4\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/></Relationships>", "xl/sharedStrings.xml": "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"31\" uniqueCount=\"28\"><si><t>Wave 1</t></si><si><t>Wave 2</t></si><si><t>Wave 3</t></si><si><t xml:space=\"preserve\">Wave in plan </t></si><si><t xml:space=\"preserve\">Actual in </t></si><si><t xml:space=\"preserve\">Wave Out plan </t></si><si><t xml:space=\"preserve\">Actual Out </t></si><si><t xml:space=\"preserve\">Average LAT </t></si><si><t xml:space=\"preserve\">On Time </t></si><si><t xml:space=\"preserve\">Late </t></si><si><t>Why</t></si><si><t xml:space=\"preserve\">Action Plan </t></si><si><t xml:space=\"preserve\">EXEMPLE </t></si><si><t>OTD</t></si><si><t>DWV9</t></si><si><t xml:space=\"preserve\">Total </t></si><si><t xml:space=\"preserve\">Datas from Yard </t></si><si><t>STSA</t></si><si><t>TEND</t></si><si><t xml:space=\"preserve\">Risques OTD </t></si><si><t xml:space=\"preserve\">Vague complète/ incomplète, routes manquantes, routes en +\r\n</t></si><si><t>Issues</t></si><si><t>Autres routes</t></si><si><t xml:space=\"preserve\">Quelle route ? Pourquoi ce retard ? Bloc modifié ? </t></si><si><t>Wave 5</t></si><si><t>Wave 6</t></si><si><t>Cargos</t></si><si><t>Wave 4</t></si></sst>", "xl/styles.xml": "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\" mc:Ignorable=\"x14ac x16r2 xr\" xmlns:x14ac=\"http://schemas.microsoft.com/office/spreadsheetml/2009/9/ac\" xmlns:x16r2=\"http://schemas.microsoft.com/office/spreadsheetml/2015/02/main\" xmlns:xr=\"http://schemas.microsoft.com/office/spreadsheetml/2014/revision\"><numFmts count=\"1\"><numFmt numFmtId=\"164\" formatCode=\"[$-409]h:mm\\ AM/PM;@\"/></numFmts><fonts count=\"11\" x14ac:knownFonts=\"1\"><font><sz val=\"11\"/><color theme=\"1\"/><name val=\"Calibri\"/><family val=\"2\"/><scheme val=\"minor\"/></font><font><sz val=\"11\"/><color theme=\"1\"/><name val=\"Calibri\"/><family val=\"2\"/><scheme val=\"minor\"/></font><font><b/><sz val=\"11\"/><color theme=\"1\"/><name val=\"Calibri\"/><family val=\"2\"/><scheme val=\"minor\"/></font><font><b/><sz val=\"14\"/><color theme=\"1\"/><name val=\"Calibri\"/><family val=\"2\"/><scheme val=\"minor\"/></font><font><b/><i/><sz val=\"9\"/><color theme=\"1\"/><name val=\"Calibri\"/><family val=\"2\"/><scheme val=\"minor\"/></font><font><i/><sz val=\"9\"/><color theme=\"1\"/><name val=\"Calibri\"/><family val=\"2\"/><scheme val=\"minor\"/></font><font><sz val=\"11\"/><color rgb=\"FF212F3E\"/><name val=\"Calibri\"/><family val=\"2\"/><scheme val=\"minor\"/></font><font><sz val=\"12\"/><color theme=\"1\"/><name val=\"Segoe UI\"/><family val=\"2\"/></font><font><sz val=\"11\"/><color theme=\"1\"/><name val=\"Segoe UI\"/><family val=\"2\"/></font><font><sz val=\"10\"/><color rgb=\"FF212F3E\"/><name val=\"Segoe UI Emoji\"/><family val=\"2\"/></font><font><sz val=\"8\"/><name val=\"Calibri\"/><family val=\"2\"/><scheme val=\"minor\"/></font></fonts><fills count=\"5\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill><fill><patternFill patternType=\"gray0625\"/></fill><fill><patternFill patternType=\"solid\"><fgColor theme=\"7\" tint=\"0.79998168889431442\"/><bgColor indexed=\"64\"/></patternFill></fill><fill><patternFill patternType=\"solid\"><fgColor theme=\"7\" tint=\"0.39997558519241921\"/><bgColor indexed=\"64\"/></patternFill></fill></fills><borders count=\"2\"><border><left/><right/><top/><bottom/><diagonal/></border><border><left style=\"medium\"><color rgb=\"FFE6E6E6\"/></left><right style=\"medium\"><color rgb=\"FFE6E6E6\"/></right><top style=\"medium\"><color rgb=\"FFE6E6E6\"/></top><bottom style=\"medium\"><color rgb=\"FFE6E6E6\"/></bottom><diagonal/></border></borders><cellStyleXfs count=\"2\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/><xf numFmtId=\"9\" fontId=\"1\" fillId=\"0\" borderId=\"0\" applyFont=\"0\" applyFill=\"0\" applyBorder=\"0\" applyAlignment=\"0\" applyProtection=\"0\"/></cellStyleXfs><cellXfs count=\"40\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\"/></xf><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyAlignment=\"1\"><alignment horizontal=\"center\"/></xf><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\"/></xf><xf numFmtId=\"0\" fontId=\"2\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\"/><xf numFmtId=\"0\" fontId=\"5\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\"/><xf numFmtId=\"0\" fontId=\"4\" fillId=\"3\" borderId=\"0\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\"/></xf><xf numFmtId=\"18\" fontId=\"5\" fillId=\"3\" borderId=\"1\" xfId=\"0\" applyNumberFormat=\"1\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\" wrapText=\"1\"/></xf><xf numFmtId=\"20\" fontId=\"5\" fillId=\"3\" borderId=\"1\" xfId=\"0\" applyNumberFormat=\"1\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\" wrapText=\"1\"/></xf><xf numFmtId=\"0\" fontId=\"5\" fillId=\"3\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\" wrapText=\"1\"/></xf><xf numFmtId=\"0\" fontId=\"5\" fillId=\"3\" borderId=\"0\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyAlignment=\"1\"><alignment vertical=\"center\" wrapText=\"1\"/></xf><xf numFmtId=\"0\" fontId=\"5\" fillId=\"3\" borderId=\"0\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\"/></xf><xf numFmtId=\"0\" fontId=\"3\" fillId=\"4\" borderId=\"0\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\"/></xf><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\"/></xf><xf numFmtId=\"20\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\"/></xf><xf numFmtId=\"164\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\"/></xf><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\" wrapText=\"1\"/></xf><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyAlignment=\"1\"><alignment horizontal=\"left\" vertical=\"center\"/></xf><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyAlignment=\"1\"><alignment vertical=\"center\"/></xf><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\"/></xf><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\"/></xf><xf numFmtId=\"0\" fontId=\"7\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"left\" vertical=\"center\" wrapText=\"1\"/></xf><xf numFmtId=\"0\" fontId=\"7\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"left\"/></xf><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\"/></xf><xf numFmtId=\"20\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\"/></xf><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\"/></xf><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyAlignment=\"1\"><alignment horizontal=\"center\" wrapText=\"1\"/></xf><xf numFmtId=\"0\" fontId=\"8\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\" wrapText=\"1\"/></xf><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\"/></xf><xf numFmtId=\"0\" fontId=\"5\" fillId=\"3\" borderId=\"0\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"top\" wrapText=\"1\"/></xf><xf numFmtId=\"0\" fontId=\"9\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" wrapText=\"1\"/></xf><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\"/></xf><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\"/></xf><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyBorder=\"1\" applyAlignment=\"1\"><alignment vertical=\"center\" wrapText=\"1\"/></xf><xf numFmtId=\"0\" fontId=\"6\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment wrapText=\"1\"/></xf><xf numFmtId=\"0\" fontId=\"9\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\" wrapText=\"1\"/></xf><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyAlignment=\"1\"><alignment horizontal=\"left\" vertical=\"center\" wrapText=\"1\"/></xf><xf numFmtId=\"9\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"1\" applyFont=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\"/></xf><xf numFmtId=\"0\" fontId=\"0\" fillId=\"2\" borderId=\"0\" xfId=\"0\" applyFill=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\"/></xf><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\"/></xf></cellXfs><cellStyles count=\"2\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/><cellStyle name=\"Percent\" xfId=\"1\" builtinId=\"5\"/></cellStyles><dxfs count=\"0\"/><tableStyles count=\"0\" defaultTableStyle=\"TableStyleMedium2\" defaultPivotStyle=\"PivotStyleLight16\"/><extLst><ext uri=\"{EB79DEF2-80B8-43e5-95BD-54CBDDF9020C}\" xmlns:x14=\"http://schemas.microsoft.com/office/spreadsheetml/2009/9/main\"><x14:slicerStyles defaultSlicerStyle=\"SlicerStyleLight1\"/></ext><ext uri=\"{9260A510-F301-46a8-8635-F512D64BE5F5}\" xmlns:x15=\"http://schemas.microsoft.com/office/spreadsheetml/2010/11/main\"><x15:timelineStyles defaultTimelineStyle=\"TimeSlicerStyleLight1\"/></ext></extLst></styleSheet>", "xl/theme/theme1.xml": "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n<a:theme xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" name=\"Office 2013 - 2022 Theme\"><a:themeElements><a:clrScheme name=\"Office 2013 - 2022\"><a:dk1><a:sysClr val=\"windowText\" lastClr=\"000000\"/></a:dk1><a:lt1><a:sysClr val=\"window\" lastClr=\"FFFFFF\"/></a:lt1><a:dk2><a:srgbClr val=\"44546A\"/></a:dk2><a:lt2><a:srgbClr val=\"E7E6E6\"/></a:lt2><a:accent1><a:srgbClr val=\"4472C4\"/></a:accent1><a:accent2><a:srgbClr val=\"ED7D31\"/></a:accent2><a:accent3><a:srgbClr val=\"A5A5A5\"/></a:accent3><a:accent4><a:srgbClr val=\"FFC000\"/></a:accent4><a:accent5><a:srgbClr val=\"5B9BD5\"/></a:accent5><a:accent6><a:srgbClr val=\"70AD47\"/></a:accent6><a:hlink><a:srgbClr val=\"0563C1\"/></a:hlink><a:folHlink><a:srgbClr val=\"954F72\"/></a:folHlink></a:clrScheme><a:fontScheme name=\"Office 2013 - 2022\"><a:majorFont><a:latin typeface=\"Calibri Light\" panose=\"020F0302020204030204\"/><a:ea typeface=\"\"/><a:cs typeface=\"\"/><a:font script=\"Jpan\" typeface=\"游ゴシック Light\"/><a:font script=\"Hang\" typeface=\"맑은 고딕\"/><a:font script=\"Hans\" typeface=\"等线 Light\"/><a:font script=\"Hant\" typeface=\"新細明體\"/><a:font script=\"Arab\" typeface=\"Times New Roman\"/><a:font script=\"Hebr\" typeface=\"Times New Roman\"/><a:font script=\"Thai\" typeface=\"Tahoma\"/><a:font script=\"Ethi\" typeface=\"Nyala\"/><a:font script=\"Beng\" typeface=\"Vrinda\"/><a:font script=\"Gujr\" typeface=\"Shruti\"/><a:font script=\"Khmr\" typeface=\"MoolBoran\"/><a:font script=\"Knda\" typeface=\"Tunga\"/><a:font script=\"Guru\" typeface=\"Raavi\"/><a:font script=\"Cans\" typeface=\"Euphemia\"/><a:font script=\"Cher\" typeface=\"Plantagenet Cherokee\"/><a:font script=\"Yiii\" typeface=\"Microsoft Yi Baiti\"/><a:font script=\"Tibt\" typeface=\"Microsoft Himalaya\"/><a:font script=\"Thaa\" typeface=\"MV Boli\"/><a:font script=\"Deva\" typeface=\"Mangal\"/><a:font script=\"Telu\" typeface=\"Gautami\"/><a:font script=\"Taml\" typeface=\"Latha\"/><a:font script=\"Syrc\" typeface=\"Estrangelo Edessa\"/><a:font script=\"Orya\" typeface=\"Kalinga\"/><a:font script=\"Mlym\" typeface=\"Kartika\"/><a:font script=\"Laoo\" typeface=\"DokChampa\"/><a:font script=\"Sinh\" typeface=\"Iskoola Pota\"/><a:font script=\"Mong\" typeface=\"Mongolian Baiti\"/><a:font script=\"Viet\" typeface=\"Times New Roman\"/><a:font script=\"Uigh\" typeface=\"Microsoft Uighur\"/><a:font script=\"Geor\" typeface=\"Sylfaen\"/><a:font script=\"Armn\" typeface=\"Arial\"/><a:font script=\"Bugi\" typeface=\"Leelawadee UI\"/><a:font script=\"Bopo\" typeface=\"Microsoft JhengHei\"/><a:font script=\"Java\" typeface=\"Javanese Text\"/><a:font script=\"Lisu\" typeface=\"Segoe UI\"/><a:font script=\"Mymr\" typeface=\"Myanmar Text\"/><a:font script=\"Nkoo\" typeface=\"Ebrima\"/><a:font script=\"Olck\" typeface=\"Nirmala UI\"/><a:font script=\"Osma\" typeface=\"Ebrima\"/><a:font script=\"Phag\" typeface=\"Phagspa\"/><a:font script=\"Syrn\" typeface=\"Estrangelo Edessa\"/><a:font script=\"Syrj\" typeface=\"Estrangelo Edessa\"/><a:font script=\"Syre\" typeface=\"Estrangelo Edessa\"/><a:font script=\"Sora\" typeface=\"Nirmala UI\"/><a:font script=\"Tale\" typeface=\"Microsoft Tai Le\"/><a:font script=\"Talu\" typeface=\"Microsoft New Tai Lue\"/><a:font script=\"Tfng\" typeface=\"Ebrima\"/></a:majorFont><a:minorFont><a:latin typeface=\"Calibri\" panose=\"020F0502020204030204\"/><a:ea typeface=\"\"/><a:cs typeface=\"\"/><a:font script=\"Jpan\" typeface=\"游ゴシック\"/><a:font script=\"Hang\" typeface=\"맑은 고딕\"/><a:font script=\"Hans\" typeface=\"等线\"/><a:font script=\"Hant\" typeface=\"新細明體\"/><a:font script=\"Arab\" typeface=\"Arial\"/><a:font script=\"Hebr\" typeface=\"Arial\"/><a:font script=\"Thai\" typeface=\"Tahoma\"/><a:font script=\"Ethi\" typeface=\"Nyala\"/><a:font script=\"Beng\" typeface=\"Vrinda\"/><a:font script=\"Gujr\" typeface=\"Shruti\"/><a:font script=\"Khmr\" typeface=\"DaunPenh\"/><a:font script=\"Knda\" typeface=\"Tunga\"/><a:font script=\"Guru\" typeface=\"Raavi\"/><a:font script=\"Cans\" typeface=\"Euphemia\"/><a:font script=\"Cher\" typeface=\"Plantagenet Cherokee\"/><a:font script=\"Yiii\" typeface=\"Microsoft Yi Baiti\"/><a:font script=\"Tibt\" typeface=\"Microsoft Himalaya\"/><a:font script=\"Thaa\" typeface=\"MV Boli\"/><a:font script=\"Deva\" typeface=\"Mangal\"/><a:font script=\"Telu\" typeface=\"Gautami\"/><a:font script=\"Taml\" typeface=\"Latha\"/><a:font script=\"Syrc\" typeface=\"Estrangelo Edessa\"/><a:font script=\"Orya\" typeface=\"Kalinga\"/><a:font script=\"Mlym\" typeface=\"Kartika\"/><a:font script=\"Laoo\" typeface=\"DokChampa\"/><a:font script=\"Sinh\" typeface=\"Iskoola Pota\"/><a:font script=\"Mong\" typeface=\"Mongolian Baiti\"/><a:font script=\"Viet\" typeface=\"Arial\"/><a:font script=\"Uigh\" typeface=\"Microsoft Uighur\"/><a:font script=\"Geor\" typeface=\"Sylfaen\"/><a:font script=\"Armn\" typeface=\"Arial\"/><a:font script=\"Bugi\" typeface=\"Leelawadee UI\"/><a:font script=\"Bopo\" typeface=\"Microsoft JhengHei\"/><a:font script=\"Java\" typeface=\"Javanese Text\"/><a:font script=\"Lisu\" typeface=\"Segoe UI\"/><a:font script=\"Mymr\" typeface=\"Myanmar Text\"/><a:font script=\"Nkoo\" typeface=\"Ebrima\"/><a:font script=\"Olck\" typeface=\"Nirmala UI\"/><a:font script=\"Osma\" typeface=\"Ebrima\"/><a:font script=\"Phag\" typeface=\"Phagspa\"/><a:font script=\"Syrn\" typeface=\"Estrangelo Edessa\"/><a:font script=\"Syrj\" typeface=\"Estrangelo Edessa\"/><a:font script=\"Syre\" typeface=\"Estrangelo Edessa\"/><a:font script=\"Sora\" typeface=\"Nirmala UI\"/><a:font script=\"Tale\" typeface=\"Microsoft Tai Le\"/><a:font script=\"Talu\" typeface=\"Microsoft New Tai Lue\"/><a:font script=\"Tfng\" typeface=\"Ebrima\"/></a:minorFont></a:fontScheme><a:fmtScheme name=\"Office 2013 - 2022\"><a:fillStyleLst><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill><a:gradFill rotWithShape=\"1\"><a:gsLst><a:gs pos=\"0\"><a:schemeClr val=\"phClr\"><a:lumMod val=\"110000\"/><a:satMod val=\"105000\"/><a:tint val=\"67000\"/></a:schemeClr></a:gs><a:gs pos=\"50000\"><a:schemeClr val=\"phClr\"><a:lumMod val=\"105000\"/><a:satMod val=\"103000\"/><a:tint val=\"73000\"/></a:schemeClr></a:gs><a:gs pos=\"100000\"><a:schemeClr val=\"phClr\"><a:lumMod val=\"105000\"/><a:satMod val=\"109000\"/><a:tint val=\"81000\"/></a:schemeClr></a:gs></a:gsLst><a:lin ang=\"5400000\" scaled=\"0\"/></a:gradFill><a:gradFill rotWithShape=\"1\"><a:gsLst><a:gs pos=\"0\"><a:schemeClr val=\"phClr\"><a:satMod val=\"103000\"/><a:lumMod val=\"102000\"/><a:tint val=\"94000\"/></a:schemeClr></a:gs><a:gs pos=\"50000\"><a:schemeClr val=\"phClr\"><a:satMod val=\"110000\"/><a:lumMod val=\"100000\"/><a:shade val=\"100000\"/></a:schemeClr></a:gs><a:gs pos=\"100000\"><a:schemeClr val=\"phClr\"><a:lumMod val=\"99000\"/><a:satMod val=\"120000\"/><a:shade val=\"78000\"/></a:schemeClr></a:gs></a:gsLst><a:lin ang=\"5400000\" scaled=\"0\"/></a:gradFill></a:fillStyleLst><a:lnStyleLst><a:ln w=\"6350\" cap=\"flat\" cmpd=\"sng\" algn=\"ctr\"><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill><a:prstDash val=\"solid\"/><a:miter lim=\"800000\"/></a:ln><a:ln w=\"12700\" cap=\"flat\" cmpd=\"sng\" algn=\"ctr\"><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill><a:prstDash val=\"solid\"/><a:miter lim=\"800000\"/></a:ln><a:ln w=\"19050\" cap=\"flat\" cmpd=\"sng\" algn=\"ctr\"><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill><a:prstDash val=\"solid\"/><a:miter lim=\"800000\"/></a:ln></a:lnStyleLst><a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst><a:outerShdw blurRad=\"57150\" dist=\"19050\" dir=\"5400000\" algn=\"ctr\" rotWithShape=\"0\"><a:srgbClr val=\"000000\"><a:alpha val=\"63000\"/></a:srgbClr></a:outerShdw></a:effectLst></a:effectStyle></a:effectStyleLst><a:bgFillStyleLst><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill><a:solidFill><a:schemeClr val=\"phClr\"><a:tint val=\"95000\"/><a:satMod val=\"170000\"/></a:schemeClr></a:solidFill><a:gradFill rotWithShape=\"1\"><a:gsLst><a:gs pos=\"0\"><a:schemeClr val=\"phClr\"><a:tint val=\"93000\"/><a:satMod val=\"150000\"/><a:shade val=\"98000\"/><a:lumMod val=\"102000\"/></a:schemeClr></a:gs><a:gs pos=\"50000\"><a:schemeClr val=\"phClr\"><a:tint val=\"98000\"/><a:satMod val=\"130000\"/><a:shade val=\"90000\"/><a:lumMod val=\"103000\"/></a:schemeClr></a:gs><a:gs pos=\"100000\"><a:schemeClr val=\"phClr\"><a:shade val=\"63000\"/><a:satMod val=\"120000\"/></a:schemeClr></a:gs></a:gsLst><a:lin ang=\"5400000\" scaled=\"0\"/></a:gradFill></a:bgFillStyleLst></a:fmtScheme></a:themeElements><a:objectDefaults/><a:extraClrSchemeLst/><a:extLst><a:ext uri=\"{05A4C25C-085E-4340-85A3-A5531E510DB2}\"><thm15:themeFamily xmlns:thm15=\"http://schemas.microsoft.com/office/thememl/2012/main\" name=\"Office 2013 - 2022 Theme\" id=\"{62F939B6-93AF-4DB8-9C6B-D6C7DFDC589F}\" vid=\"{4A3C46E8-61CC-4603-A589-7422A47A8E4A}\"/></a:ext></a:extLst></a:theme>", "xl/workbook.xml": "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\" mc:Ignorable=\"x15 xr xr6 xr10 xr2\" xmlns:x15=\"http://schemas.microsoft.com/office/spreadsheetml/2010/11/main\" xmlns:xr=\"http://schemas.microsoft.com/office/spreadsheetml/2014/revision\" xmlns:xr6=\"http://schemas.microsoft.com/office/spreadsheetml/2016/revision6\" xmlns:xr10=\"http://schemas.microsoft.com/office/spreadsheetml/2016/revision10\" xmlns:xr2=\"http://schemas.microsoft.com/office/spreadsheetml/2015/revision2\"><fileVersion appName=\"xl\" lastEdited=\"7\" lowestEdited=\"7\" rupBuild=\"27932\"/><workbookPr defaultThemeVersion=\"166925\"/><xr:revisionPtr revIDLastSave=\"0\" documentId=\"13_ncr:1_{BCE21988-F010-45D2-880E-C08D31F727CB}\" xr6:coauthVersionLast=\"47\" xr6:coauthVersionMax=\"47\" xr10:uidLastSave=\"{00000000-0000-0000-0000-000000000000}\"/><bookViews><workbookView xWindow=\"-110\" yWindow=\"-110\" windowWidth=\"19420\" windowHeight=\"10300\" xr2:uid=\"{963E0FE5-4C03-44E3-BDC4-7B2370A3F84C}\"/></bookViews><sheets><sheet name=\"MIDDAY\" sheetId=\"1\" r:id=\"rId1\"/><sheet name=\"DEA D-0\" sheetId=\"2\" r:id=\"rId2\"/></sheets><calcPr calcId=\"191029\" fullCalcOnLoad=\"1\"/><extLst><ext uri=\"{140A7094-0E35-4892-8432-C4D2E57EDEB5}\" xmlns:x15=\"http://schemas.microsoft.com/office/spreadsheetml/2010/11/main\"><x15:workbookPr chartTrackingRefBase=\"1\"/></ext><ext uri=\"{B58B0392-4F1F-4190-BB64-5DF3571DCE5F}\" xmlns:xcalcf=\"http://schemas.microsoft.com/office/spreadsheetml/2018/calcfeatures\"><xcalcf:calcFeatures><xcalcf:feature name=\"microsoft.com:RD\"/><xcalcf:feature name=\"microsoft.com:Single\"/><xcalcf:feature name=\"microsoft.com:FV\"/><xcalcf:feature name=\"microsoft.com:CNMTM\"/><xcalcf:feature name=\"microsoft.com:LET_WF\"/></xcalcf:calcFeatures></ext><ext uri=\"{D14903EA-33C4-47F7-8F05-3474C54BE107}\" xmlns:xlwcv=\"http://schemas.microsoft.com/office/spreadsheetml/2024/workbookCompatibilityVersion\"><xlwcv:version setVersion=\"1\"/></ext></extLst></workbook>", "xl/worksheets/sheet1.xml": "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\" mc:Ignorable=\"x14ac xr xr2 xr3\" xmlns:x14ac=\"http://schemas.microsoft.com/office/spreadsheetml/2009/9/ac\" xmlns:xr=\"http://schemas.microsoft.com/office/spreadsheetml/2014/revision\" xmlns:xr2=\"http://schemas.microsoft.com/office/spreadsheetml/2015/revision2\" xmlns:xr3=\"http://schemas.microsoft.com/office/spreadsheetml/2016/revision3\" xr:uid=\"{5784504C-E874-4DB5-BD6F-6671843D9DC6}\"><dimension ref=\"A1:T37\"/><sheetViews><sheetView tabSelected=\"1\" zoomScale=\"90\" zoomScaleNormal=\"90\" workbookViewId=\"0\"><selection activeCell=\"A5\" sqref=\"A5\"/></sheetView></sheetViews><sheetFormatPr defaultColWidth=\"10.90625\" defaultRowHeight=\"14.5\" x14ac:dyDescent=\"0.35\"/><cols><col min=\"1\" max=\"1\" width=\"14.08984375\" bestFit=\"1\" customWidth=\"1\"/><col min=\"2\" max=\"2\" width=\"12.26953125\" bestFit=\"1\" customWidth=\"1\"/><col min=\"4\" max=\"5\" width=\"13.7265625\" bestFit=\"1\" customWidth=\"1\"/><col min=\"6\" max=\"6\" width=\"11.7265625\" bestFit=\"1\" customWidth=\"1\"/><col min=\"9\" max=\"9\" width=\"28\" customWidth=\"1\"/><col min=\"10\" max=\"10\" width=\"50.90625\" customWidth=\"1\"/></cols><sheetData><row r=\"1\" spans=\"1:20\" x14ac:dyDescent=\"0.35\"><c r=\"A1\" s=\"4\" t=\"s\"><v>16</v></c></row><row r=\"3\" spans=\"1:20\" ht=\"19\" thickBot=\"1\" x14ac:dyDescent=\"0.4\"><c r=\"A3\" s=\"12\" t=\"s\"><v>14</v></c><c r=\"B3\" s=\"1\" t=\"s\"><v>3</v></c><c r=\"C3\" s=\"1\" t=\"s\"><v>4</v></c><c r=\"D3\" s=\"1\" t=\"s\"><v>5</v></c><c r=\"E3\" s=\"1\" t=\"s\"><v>6</v></c><c r=\"F3\" s=\"1\" t=\"s\"><v>7</v></c><c r=\"G3\" s=\"1\" t=\"s\"><v>8</v></c><c r=\"H3\" s=\"1\" t=\"s\"><v>9</v></c><c r=\"I3\" s=\"1\" t=\"s\"><v>21</v></c><c r=\"J3\" s=\"1\" t=\"s\"><v>19</v></c><c r=\"K3\" s=\"1\" t=\"s\"><v>10</v></c><c r=\"L3\" s=\"1\" t=\"s\"><v>10</v></c><c r=\"M3\" s=\"1\" t=\"s\"><v>10</v></c><c r=\"N3\" s=\"1\" t=\"s\"><v>10</v></c><c r=\"O3\" s=\"1\" t=\"s\"><v>11</v></c></row><row r=\"4\" spans=\"1:20\" s=\"2\" customFormat=\"1\" ht=\"23.5\" customHeight=\"1\" thickBot=\"1\" x14ac:dyDescent=\"0.4\"><c r=\"A4\" s=\"6\" t=\"s\"><v>12</v></c><c r=\"B4\" s=\"7\"><v>0.44097222222222227</v></c><c r=\"C4\" s=\"7\"><v>0.44097222222222227</v></c><c r=\"D4\" s=\"7\"><v>0.4513888888888889</v></c><c r=\"E4\" s=\"7\"><v>0.4513888888888889</v></c><c r=\"F4\" s=\"8\"><v>1.0416666666666666E-2</v></c><c r=\"G4\" s=\"9\"><v>14</v></c><c r=\"H4\" s=\"9\"><v>2</v></c><c r=\"I4\" s=\"29\" t=\"s\"><v>20</v></c><c r=\"J4\" s=\"9\" t=\"s\"><v>23</v></c><c r=\"K4\" s=\"9\"/><c r=\"L4\" s=\"11\"/><c r=\"M4\" s=\"11\"/><c r=\"N4\" s=\"11\"/><c r=\"O4\" s=\"11\"/><c r=\"P4\" s=\"5\"/><c r=\"Q4\" s=\"5\"/><c r=\"R4\" s=\"5\"/><c r=\"S4\" s=\"5\"/><c r=\"T4\" s=\"5\"/></row><row r=\"5\" spans=\"1:20\" ht=\"15\" x14ac:dyDescent=\"0.4\"><c r=\"A5\" s=\"1\" t=\"s\"><v>0</v></c><c r=\"B5\" s=\"14\"><v>0.41319444444444442</v></c><c r=\"C5\" s=\"14\"><v>0.41319444444444442</v></c><c r=\"D5\" s=\"14\"><v>0.42708333333333331</v></c><c r=\"E5\" s=\"14\"><v>0.4236111111111111</v></c><c r=\"F5\" s=\"24\"><v>1.3888888888888888E-2</v></c><c r=\"G5\" s=\"31\"/><c r=\"H5\" s=\"31\"><v>0</v></c><c r=\"I5\" s=\"30\"/><c r=\"J5\" s=\"36\"/><c r=\"K5\" s=\"1\"/><c r=\"L5\" s=\"1\"/><c r=\"M5\" s=\"1\"/><c r=\"N5\" s=\"1\"/><c r=\"O5\" s=\"1\"/></row><row r=\"6\" spans=\"1:20\" ht=\"15\" x14ac:dyDescent=\"0.35\"><c r=\"A6\" s=\"1\" t=\"s\"><v>1</v></c><c r=\"B6\" s=\"14\"><v>0.42708333333333331</v></c><c r=\"C6\" s=\"14\"><v>0.42708333333333331</v></c><c r=\"D6\" s=\"14\"><v>0.44097222222222221</v></c><c r=\"E6\" s=\"14\"><v>0.4375</v></c><c r=\"F6\" s=\"24\"><v>1.3888888888888888E-2</v></c><c r=\"G6\" s=\"31\"/><c r=\"H6\" s=\"31\"><v>0</v></c><c r=\"I6\" s=\"35\"/><c r=\"J6\" s=\"34\"/><c r=\"K6\" s=\"20\"/><c r=\"L6\" s=\"20\"/><c r=\"M6\" s=\"20\"/><c r=\"N6\" s=\"20\"/><c r=\"O6\" s=\"1\"/></row><row r=\"7\" spans=\"1:20\" x14ac:dyDescent=\"0.35\"><c r=\"A7\" s=\"1\" t=\"s\"><v>2</v></c><c r=\"B7\" s=\"14\"><v>0.44097222222222221</v></c><c r=\"C7\" s=\"14\"><v>0.44097222222222221</v></c><c r=\"D7\" s=\"14\"><v>0.4548611111111111</v></c><c r=\"E7\" s=\"14\"><v>0.4513888888888889</v></c><c r=\"F7\" s=\"24\"><v>1.3888888888888888E-2</v></c><c r=\"G7\" s=\"31\"/><c r=\"H7\" s=\"31\"><v>0</v></c><c r=\"I7\" s=\"16\"/><c r=\"J7\" s=\"33\"/><c r=\"K7\" s=\"20\"/><c r=\"L7\" s=\"20\"/><c r=\"M7\" s=\"20\"/><c r=\"N7\" s=\"20\"/><c r=\"O7\" s=\"1\"/></row><row r=\"8\" spans=\"1:20\" x14ac:dyDescent=\"0.35\"><c r=\"A8\" s=\"32\" t=\"s\"><v>27</v></c><c r=\"B8\" s=\"14\"><v>0.4548611111111111</v></c><c r=\"C8\" s=\"14\"><v>0.4548611111111111</v></c><c r=\"D8\" s=\"14\"><v>0.46875</v></c><c r=\"E8\" s=\"14\"><v>0.46527777777777773</v></c><c r=\"F8\" s=\"24\"><v>1.3888888888888888E-2</v></c><c r=\"G8\" s=\"32\"/><c r=\"H8\" s=\"32\"><v>0</v></c><c r=\"I8\" s=\"16\"/><c r=\"J8\" s=\"33\"/><c r=\"K8\" s=\"20\"/><c r=\"L8\" s=\"20\"/><c r=\"M8\" s=\"20\"/><c r=\"N8\" s=\"20\"/><c r=\"O8\" s=\"32\"/></row><row r=\"9\" spans=\"1:20\" x14ac:dyDescent=\"0.35\"><c r=\"A9\" s=\"31\" t=\"s\"><v>24</v></c><c r=\"B9\" s=\"14\"><v>0.46875</v></c><c r=\"C9\" s=\"14\"><v>0.46875</v></c><c r=\"D9\" s=\"14\"><v>0.4826388888888889</v></c><c r=\"E9\" s=\"14\"><v>0.47916666666666669</v></c><c r=\"F9\" s=\"24\"><v>1.3888888888888888E-2</v></c><c r=\"G9\" s=\"31\"/><c r=\"H9\" s=\"31\"><v>0</v></c><c r=\"I9\" s=\"26\"/><c r=\"J9\" s=\"20\"/><c r=\"K9\" s=\"20\"/><c r=\"L9\" s=\"20\"/><c r=\"M9\" s=\"20\"/><c r=\"N9\" s=\"20\"/><c r=\"O9\" s=\"31\"/></row><row r=\"10\" spans=\"1:20\" x14ac:dyDescent=\"0.35\"><c r=\"A10\" s=\"31\" t=\"s\"><v>25</v></c><c r=\"B10\" s=\"14\"><v>0.4826388888888889</v></c><c r=\"C10\" s=\"14\"><v>0.4826388888888889</v></c><c r=\"D10\" s=\"14\"><v>0.49652777777777779</v></c><c r=\"E10\" s=\"14\"><v>0.49305555555555558</v></c><c r=\"F10\" s=\"24\"><v>1.3888888888888888E-2</v></c><c r=\"G10\" s=\"31\"/><c r=\"H10\" s=\"31\"><v>0</v></c><c r=\"I10\" s=\"26\"/><c r=\"J10\" s=\"20\"/><c r=\"K10\" s=\"20\"/><c r=\"L10\" s=\"20\"/><c r=\"M10\" s=\"20\"/><c r=\"N10\" s=\"20\"/><c r=\"O10\" s=\"31\"/></row><row r=\"11\" spans=\"1:20\" x14ac:dyDescent=\"0.35\"><c r=\"A11\" s=\"31\"/><c r=\"B11\" s=\"14\"/><c r=\"C11\" s=\"14\"/><c r=\"D11\" s=\"14\"/><c r=\"E11\" s=\"14\"/><c r=\"F11\" s=\"24\"/><c r=\"G11\" s=\"31\"/><c r=\"H11\" s=\"31\"/><c r=\"I11\" s=\"26\"/><c r=\"J11\" s=\"20\"/><c r=\"K11\" s=\"20\"/><c r=\"L11\" s=\"20\"/><c r=\"M11\" s=\"20\"/><c r=\"N11\" s=\"20\"/><c r=\"O11\" s=\"31\"/></row><row r=\"12\" spans=\"1:20\" x14ac:dyDescent=\"0.35\"><c r=\"A12\" s=\"31\"/><c r=\"B12\" s=\"14\"/><c r=\"C12\" s=\"14\"/><c r=\"D12\" s=\"14\"/><c r=\"E12\" s=\"14\"/><c r=\"F12\" s=\"24\"/><c r=\"G12\" s=\"31\"/><c r=\"H12\" s=\"31\"/><c r=\"I12\" s=\"26\"/><c r=\"J12\" s=\"20\"/><c r=\"K12\" s=\"20\"/><c r=\"L12\" s=\"20\"/><c r=\"M12\" s=\"20\"/><c r=\"N12\" s=\"20\"/><c r=\"O12\" s=\"31\"/></row><row r=\"13\" spans=\"1:20\" ht=\"14.5\" customHeight=\"1\" x14ac:dyDescent=\"0.45\"><c r=\"A13\" s=\"28\" t=\"s\"><v>22</v></c><c r=\"B13\" s=\"14\"/><c r=\"C13\" s=\"14\"/><c r=\"D13\" s=\"14\"/><c r=\"E13\" s=\"14\"/><c r=\"F13\" s=\"24\" t=\"s\"><v>26</v></c><c r=\"G13\" s=\"28\"/><c r=\"H13\" s=\"28\"/><c r=\"I13\" s=\"27\"/><c r=\"J13\" s=\"21\"/><c r=\"K13\" s=\"22\"/><c r=\"L13\" s=\"20\"/><c r=\"M13\" s=\"20\"/><c r=\"N13\" s=\"20\"/><c r=\"O13\" s=\"28\"/></row><row r=\"14\" spans=\"1:20\" x14ac:dyDescent=\"0.35\"><c r=\"A14\" s=\"1\"/><c r=\"B14\" s=\"14\"/><c r=\"C14\" s=\"14\"/><c r=\"D14\" s=\"14\"/><c r=\"E14\" s=\"14\"/><c r=\"F14\" s=\"24\"/><c r=\"G14\" s=\"25\"/><c r=\"H14\" s=\"25\"/><c r=\"I14\" s=\"23\"/><c r=\"J14\" s=\"20\"/><c r=\"K14\" s=\"20\"/><c r=\"L14\" s=\"20\"/><c r=\"M14\" s=\"20\"/><c r=\"N14\" s=\"20\"/><c r=\"O14\" s=\"1\"/></row><row r=\"15\" spans=\"1:20\" x14ac:dyDescent=\"0.35\"><c r=\"A15\" s=\"1\"/><c r=\"B15\" s=\"14\"/><c r=\"C15\" s=\"14\"/><c r=\"D15\" s=\"14\"/><c r=\"E15\" s=\"14\"/><c r=\"F15\" s=\"24\"/><c r=\"G15\" s=\"28\"><f>SUM(G5:G13)</f></c><c r=\"H15\" s=\"28\"><f>SUM(H5:H13)</f></c><c r=\"I15\" s=\"23\"/><c r=\"J15\" s=\"20\"/><c r=\"K15\" s=\"20\"/><c r=\"L15\" s=\"20\"/><c r=\"M15\" s=\"20\"/><c r=\"N15\" s=\"20\"/><c r=\"O15\" s=\"1\"/></row><row r=\"16\" spans=\"1:20\" x14ac:dyDescent=\"0.35\"><c r=\"A16\" s=\"1\"/><c r=\"B16\" s=\"14\"/><c r=\"C16\" s=\"14\"/><c r=\"D16\" s=\"14\"/><c r=\"E16\" s=\"14\"/><c r=\"F16\" s=\"24\"/><c r=\"G16\" s=\"39\"/><c r=\"H16\" s=\"39\"/><c r=\"I16\" s=\"23\"/><c r=\"J16\" s=\"20\"/><c r=\"K16\" s=\"20\"/><c r=\"L16\" s=\"20\"/><c r=\"M16\" s=\"20\"/><c r=\"N16\" s=\"20\"/><c r=\"O16\" s=\"1\"/></row><row r=\"17\" spans=\"1:20\" x14ac:dyDescent=\"0.35\"><c r=\"A17\" s=\"1\"/><c r=\"B17\" s=\"1\"/><c r=\"C17\" s=\"1\"/><c r=\"D17\" s=\"1\"/><c r=\"E17\" s=\"1\"/><c r=\"F17\" s=\"24\"/><c r=\"G17\" s=\"37\"><f>IFERROR(G15/(G15+H15),\"\")</f></c><c r=\"H17\" s=\"37\"/><c r=\"I17\" s=\"19\"/><c r=\"J17\" s=\"1\"/><c r=\"K17\" s=\"1\"/><c r=\"L17\" s=\"1\"/><c r=\"M17\" s=\"1\"/><c r=\"N17\" s=\"1\"/><c r=\"O17\" s=\"1\"/></row><row r=\"18\" spans=\"1:20\" x14ac:dyDescent=\"0.35\"><c r=\"A18\" s=\"1\"/><c r=\"B18\" s=\"1\"/><c r=\"C18\" s=\"1\"/><c r=\"D18\" s=\"1\"/><c r=\"E18\" s=\"1\"/><c r=\"F18\" s=\"1\"/><c r=\"G18\" s=\"1\"/><c r=\"H18\" s=\"1\"/><c r=\"I18\" s=\"19\"/><c r=\"J18\" s=\"1\"/><c r=\"K18\" s=\"1\"/><c r=\"L18\" s=\"1\"/><c r=\"M18\" s=\"1\"/><c r=\"N18\" s=\"1\"/><c r=\"O18\" s=\"1\"/></row><row r=\"19\" spans=\"1:20\" x14ac:dyDescent=\"0.35\"><c r=\"B19\" s=\"1\"/><c r=\"C19\" s=\"1\"/><c r=\"D19\" s=\"1\"/><c r=\"E19\" s=\"1\"/><c r=\"F19\" s=\"1\"/><c r=\"G19\" s=\"1\"/><c r=\"H19\" s=\"1\"/><c r=\"I19\" s=\"19\"/><c r=\"J19\" s=\"1\"/><c r=\"K19\" s=\"1\"/><c r=\"L19\" s=\"1\"/><c r=\"M19\" s=\"1\"/><c r=\"N19\" s=\"1\"/><c r=\"O19\" s=\"1\"/></row><row r=\"20\" spans=\"1:20\" x14ac:dyDescent=\"0.35\"><c r=\"B20\" s=\"1\"/><c r=\"C20\" s=\"1\"/><c r=\"D20\" s=\"1\"/><c r=\"E20\" s=\"1\"/><c r=\"F20\" s=\"1\"/><c r=\"G20\" s=\"39\"/><c r=\"H20\" s=\"39\"/><c r=\"I20\" s=\"19\"/><c r=\"J20\" s=\"1\"/><c r=\"K20\" s=\"1\"/><c r=\"L20\" s=\"1\"/><c r=\"M20\" s=\"1\"/><c r=\"N20\" s=\"1\"/><c r=\"O20\" s=\"1\"/></row><row r=\"21\" spans=\"1:20\" x14ac:dyDescent=\"0.35\"><c r=\"B21\" s=\"1\"/><c r=\"C21\" s=\"1\"/><c r=\"D21\" s=\"1\"/><c r=\"E21\" s=\"1\"/><c r=\"F21\" s=\"1\"/><c r=\"G21\" s=\"37\"/><c r=\"H21\" s=\"37\"/><c r=\"I21\" s=\"1\"/><c r=\"J21\" s=\"1\"/><c r=\"K21\" s=\"1\"/><c r=\"L21\" s=\"1\"/><c r=\"M21\" s=\"1\"/><c r=\"N21\" s=\"1\"/><c r=\"O21\" s=\"1\"/></row><row r=\"22\" spans=\"1:20\" s=\"38\" customFormat=\"1\" hidden=\"1\" x14ac:dyDescent=\"0.35\"/><row r=\"23\" spans=\"1:20\" ht=\"19\" hidden=\"1\" thickBot=\"1\" x14ac:dyDescent=\"0.4\"><c r=\"A23\" s=\"12\"/><c r=\"B23\" s=\"3\"/><c r=\"C23\" s=\"3\"/><c r=\"D23\" s=\"3\"/><c r=\"E23\" s=\"3\"/><c r=\"F23\" s=\"3\"/><c r=\"G23\" s=\"3\"/><c r=\"H23\" s=\"3\"/><c r=\"I23\" s=\"3\"/><c r=\"J23\" s=\"3\"/><c r=\"K23\" s=\"3\"/><c r=\"L23\" s=\"3\"/><c r=\"M23\" s=\"3\"/><c r=\"N23\" s=\"3\"/><c r=\"O23\" s=\"3\"/></row><row r=\"24\" spans=\"1:20\" ht=\"27\" hidden=\"1\" customHeight=\"1\" thickBot=\"1\" x14ac:dyDescent=\"0.4\"><c r=\"A24\" s=\"6\"/><c r=\"B24\" s=\"7\"/><c r=\"C24\" s=\"7\"/><c r=\"D24\" s=\"7\"/><c r=\"E24\" s=\"7\"/><c r=\"F24\" s=\"8\"/><c r=\"G24\" s=\"9\"/><c r=\"H24\" s=\"9\"/><c r=\"I24\" s=\"10\"/><c r=\"J24\" s=\"9\"/><c r=\"K24\" s=\"9\"/><c r=\"L24\" s=\"11\"/><c r=\"M24\" s=\"11\"/><c r=\"N24\" s=\"11\"/><c r=\"O24\" s=\"11\"/><c r=\"P24\" s=\"5\"/><c r=\"Q24\" s=\"5\"/><c r=\"R24\" s=\"5\"/><c r=\"S24\" s=\"5\"/><c r=\"T24\" s=\"5\"/></row><row r=\"25\" spans=\"1:20\" x14ac:dyDescent=\"0.35\"><c r=\"A25\" s=\"3\"/><c r=\"B25\" s=\"15\"/><c r=\"C25\" s=\"15\"/><c r=\"D25\" s=\"15\"/><c r=\"E25\" s=\"15\"/><c r=\"F25\" s=\"14\"/><c r=\"G25\" s=\"13\"/><c r=\"H25\" s=\"13\"/><c r=\"J25\" s=\"3\"/><c r=\"K25\" s=\"3\"/><c r=\"L25\" s=\"3\"/><c r=\"M25\" s=\"3\"/><c r=\"N25\" s=\"3\"/><c r=\"O25\" s=\"3\"/></row><row r=\"26\" spans=\"1:20\" x14ac:dyDescent=\"0.35\"><c r=\"A26\" s=\"3\"/><c r=\"B26\" s=\"15\"/><c r=\"C26\" s=\"15\"/><c r=\"D26\" s=\"15\"/><c r=\"E26\" s=\"15\"/><c r=\"F26\" s=\"14\"/><c r=\"G26\" s=\"13\"/><c r=\"H26\" s=\"13\"/><c r=\"I26\" s=\"13\"/><c r=\"J26\" s=\"3\"/><c r=\"K26\" s=\"3\"/><c r=\"L26\" s=\"3\"/><c r=\"M26\" s=\"3\"/><c r=\"N26\" s=\"3\"/><c r=\"O26\" s=\"3\"/></row><row r=\"27\" spans=\"1:20\" s=\"18\" customFormat=\"1\" ht=\"17\" customHeight=\"1\" x14ac:dyDescent=\"0.35\"><c r=\"A27\" s=\"13\"/><c r=\"B27\" s=\"15\"/><c r=\"C27\" s=\"15\"/><c r=\"D27\" s=\"15\"/><c r=\"E27\" s=\"15\"/><c r=\"F27\" s=\"14\"/><c r=\"G27\" s=\"13\"/><c r=\"H27\" s=\"13\"/><c r=\"I27\" s=\"16\"/><c r=\"J27\" s=\"17\"/><c r=\"K27\" s=\"13\"/><c r=\"L27\" s=\"13\"/><c r=\"M27\" s=\"13\"/><c r=\"N27\" s=\"13\"/><c r=\"O27\" s=\"13\"/></row><row r=\"28\" spans=\"1:20\" x14ac:dyDescent=\"0.35\"><c r=\"A28\" s=\"3\"/><c r=\"B28\" s=\"15\"/><c r=\"C28\" s=\"15\"/><c r=\"D28\" s=\"15\"/><c r=\"E28\" s=\"15\"/><c r=\"F28\" s=\"14\"/><c r=\"G28\" s=\"13\"/><c r=\"H28\" s=\"13\"/><c r=\"I28\" s=\"13\"/><c r=\"J28\" s=\"3\"/><c r=\"K28\" s=\"3\"/><c r=\"L28\" s=\"3\"/><c r=\"M28\" s=\"3\"/><c r=\"N28\" s=\"3\"/><c r=\"O28\" s=\"3\"/></row><row r=\"29\" spans=\"1:20\" x14ac:dyDescent=\"0.35\"><c r=\"A29\" s=\"3\"/><c r=\"B29\" s=\"3\"/><c r=\"C29\" s=\"3\"/><c r=\"D29\" s=\"3\"/><c r=\"E29\" s=\"3\"/><c r=\"F29\" s=\"3\"/><c r=\"G29\" s=\"3\"/><c r=\"H29\" s=\"3\"/><c r=\"I29\" s=\"3\"/><c r=\"J29\" s=\"3\"/><c r=\"K29\" s=\"3\"/><c r=\"L29\" s=\"3\"/><c r=\"M29\" s=\"3\"/><c r=\"N29\" s=\"3\"/><c r=\"O29\" s=\"3\"/></row><row r=\"30\" spans=\"1:20\" x14ac:dyDescent=\"0.35\"><c r=\"A30\" s=\"3\"/><c r=\"B30\" s=\"3\"/><c r=\"C30\" s=\"3\"/><c r=\"D30\" s=\"3\"/><c r=\"E30\" s=\"3\"/><c r=\"F30\" s=\"3\"/><c r=\"G30\" s=\"3\"/><c r=\"H30\" s=\"3\"/><c r=\"I30\" s=\"3\"/><c r=\"J30\" s=\"3\"/><c r=\"K30\" s=\"3\"/><c r=\"L30\" s=\"3\"/><c r=\"M30\" s=\"3\"/><c r=\"N30\" s=\"3\"/><c r=\"O30\" s=\"3\"/></row><row r=\"31\" spans=\"1:20\" x14ac:dyDescent=\"0.35\"><c r=\"A31\" s=\"3\"/><c r=\"B31\" s=\"3\"/><c r=\"C31\" s=\"3\"/><c r=\"D31\" s=\"3\"/><c r=\"E31\" s=\"3\"/><c r=\"F31\" s=\"3\"/><c r=\"G31\" s=\"3\"/><c r=\"H31\" s=\"3\"/><c r=\"I31\" s=\"3\"/><c r=\"J31\" s=\"3\"/><c r=\"K31\" s=\"3\"/><c r=\"L31\" s=\"3\"/><c r=\"M31\" s=\"3\"/><c r=\"N31\" s=\"3\"/><c r=\"O31\" s=\"3\"/></row><row r=\"32\" spans=\"1:20\" x14ac:dyDescent=\"0.35\"><c r=\"A32\" s=\"3\"/><c r=\"B32\" s=\"3\"/><c r=\"C32\" s=\"3\"/><c r=\"D32\" s=\"3\"/><c r=\"E32\" s=\"3\"/><c r=\"F32\" s=\"3\"/><c r=\"G32\" s=\"3\"/><c r=\"H32\" s=\"3\"/><c r=\"I32\" s=\"3\"/><c r=\"J32\" s=\"3\"/><c r=\"K32\" s=\"3\"/><c r=\"L32\" s=\"3\"/><c r=\"M32\" s=\"3\"/><c r=\"N32\" s=\"3\"/><c r=\"O32\" s=\"3\"/></row><row r=\"33\" spans=\"1:15\" x14ac:dyDescent=\"0.35\"><c r=\"A33\" s=\"3\"/><c r=\"B33\" s=\"3\"/><c r=\"C33\" s=\"3\"/><c r=\"D33\" s=\"3\"/><c r=\"E33\" s=\"3\"/><c r=\"F33\" s=\"3\"/><c r=\"G33\" s=\"3\"/><c r=\"H33\" s=\"3\"/><c r=\"I33\" s=\"3\"/><c r=\"J33\" s=\"3\"/><c r=\"K33\" s=\"3\"/><c r=\"L33\" s=\"3\"/><c r=\"M33\" s=\"3\"/><c r=\"N33\" s=\"3\"/><c r=\"O33\" s=\"3\"/></row><row r=\"34\" spans=\"1:15\" x14ac:dyDescent=\"0.35\"><c r=\"A34\" s=\"3\"/><c r=\"B34\" s=\"3\"/><c r=\"C34\" s=\"3\"/><c r=\"D34\" s=\"3\"/><c r=\"E34\" s=\"3\"/><c r=\"F34\" s=\"3\"/><c r=\"G34\" s=\"3\"/><c r=\"H34\" s=\"3\"/><c r=\"I34\" s=\"3\"/><c r=\"J34\" s=\"3\"/><c r=\"K34\" s=\"3\"/><c r=\"L34\" s=\"3\"/><c r=\"M34\" s=\"3\"/><c r=\"N34\" s=\"3\"/><c r=\"O34\" s=\"3\"/></row><row r=\"35\" spans=\"1:15\" x14ac:dyDescent=\"0.35\"><c r=\"B35\" s=\"3\"/><c r=\"C35\" s=\"3\"/><c r=\"D35\" s=\"3\"/><c r=\"E35\" s=\"3\"/><c r=\"F35\" s=\"3\"/><c r=\"G35\" s=\"3\"/><c r=\"H35\" s=\"3\"/><c r=\"I35\" s=\"3\"/><c r=\"J35\" s=\"3\"/><c r=\"K35\" s=\"3\"/><c r=\"L35\" s=\"3\"/><c r=\"M35\" s=\"3\"/><c r=\"N35\" s=\"3\"/><c r=\"O35\" s=\"3\"/></row><row r=\"36\" spans=\"1:15\" x14ac:dyDescent=\"0.35\"><c r=\"B36\" s=\"3\"/><c r=\"C36\" s=\"3\"/><c r=\"D36\" s=\"3\"/><c r=\"E36\" s=\"3\"/><c r=\"F36\" s=\"3\"/><c r=\"G36\" s=\"39\"/><c r=\"H36\" s=\"39\"/><c r=\"I36\" s=\"3\"/><c r=\"J36\" s=\"3\"/><c r=\"K36\" s=\"3\"/><c r=\"L36\" s=\"3\"/><c r=\"M36\" s=\"3\"/><c r=\"N36\" s=\"3\"/><c r=\"O36\" s=\"3\"/></row><row r=\"37\" spans=\"1:15\" x14ac:dyDescent=\"0.35\"><c r=\"B37\" s=\"3\"/><c r=\"C37\" s=\"3\"/><c r=\"D37\" s=\"3\"/><c r=\"E37\" s=\"3\"/><c r=\"F37\" s=\"3\"/><c r=\"G37\" s=\"37\"/><c r=\"H37\" s=\"37\"/><c r=\"I37\" s=\"3\"/><c r=\"J37\" s=\"3\"/><c r=\"K37\" s=\"3\"/><c r=\"L37\" s=\"3\"/><c r=\"M37\" s=\"3\"/><c r=\"N37\" s=\"3\"/><c r=\"O37\" s=\"3\"/></row></sheetData><mergeCells count=\"7\"><mergeCell ref=\"G37:H37\"/><mergeCell ref=\"A22:XFD22\"/><mergeCell ref=\"G16:H16\"/><mergeCell ref=\"G17:H17\"/><mergeCell ref=\"G20:H20\"/><mergeCell ref=\"G21:H21\"/><mergeCell ref=\"G36:H36\"/></mergeCells><phoneticPr fontId=\"10\" type=\"noConversion\"/><pageMargins left=\"0.7\" right=\"0.7\" top=\"0.75\" bottom=\"0.75\" header=\"0.3\" footer=\"0.3\"/><pageSetup paperSize=\"9\" orientation=\"portrait\"/></worksheet>", "xl/worksheets/sheet2.xml": "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\" mc:Ignorable=\"x14ac xr xr2 xr3\" xmlns:x14ac=\"http://schemas.microsoft.com/office/spreadsheetml/2009/9/ac\" xmlns:xr=\"http://schemas.microsoft.com/office/spreadsheetml/2014/revision\" xmlns:xr2=\"http://schemas.microsoft.com/office/spreadsheetml/2015/revision2\" xmlns:xr3=\"http://schemas.microsoft.com/office/spreadsheetml/2016/revision3\" xr:uid=\"{D4B6A8F2-396D-4C41-9934-5F29FC9B68DC}\"><dimension ref=\"A2:D14\"/><sheetViews><sheetView workbookViewId=\"0\"><selection activeCell=\"D2\" sqref=\"D2\"/></sheetView></sheetViews><sheetFormatPr defaultColWidth=\"10.90625\" defaultRowHeight=\"14.5\" x14ac:dyDescent=\"0.35\"/><cols><col min=\"2\" max=\"2\" width=\"31.54296875\" bestFit=\"1\" customWidth=\"1\"/><col min=\"3\" max=\"3\" width=\"24.90625\" bestFit=\"1\" customWidth=\"1\"/></cols><sheetData><row r=\"2\" spans=\"1:4\" x14ac:dyDescent=\"0.35\"><c r=\"B2\" s=\"2\" t=\"s\"><v>17</v></c><c r=\"C2\" s=\"2\" t=\"s\"><v>18</v></c><c r=\"D2\" s=\"2\" t=\"s\"><v>15</v></c></row><row r=\"3\" spans=\"1:4\" ht=\"18.5\" x14ac:dyDescent=\"0.35\"><c r=\"A3\" s=\"12\" t=\"s\"><v>13</v></c><c r=\"B3\" s=\"2\"><v>0</v></c><c r=\"C3\" s=\"2\"><v>0</v></c><c r=\"D3\" s=\"2\"><f>SUM(B3:C3)</f></c></row><row r=\"4\" spans=\"1:4\" x14ac:dyDescent=\"0.35\"><c r=\"B4\" s=\"2\"/><c r=\"C4\" s=\"2\"/><c r=\"D4\" s=\"2\"/></row><row r=\"5\" spans=\"1:4\" x14ac:dyDescent=\"0.35\"><c r=\"B5\" s=\"2\"/><c r=\"C5\" s=\"2\"/><c r=\"D5\" s=\"2\"/></row><row r=\"6\" spans=\"1:4\" x14ac:dyDescent=\"0.35\"><c r=\"B6\" s=\"2\"/><c r=\"C6\" s=\"2\"/><c r=\"D6\" s=\"2\"/></row><row r=\"7\" spans=\"1:4\" x14ac:dyDescent=\"0.35\"><c r=\"B7\" s=\"2\"/><c r=\"C7\" s=\"2\"/><c r=\"D7\" s=\"2\"/></row><row r=\"8\" spans=\"1:4\" x14ac:dyDescent=\"0.35\"><c r=\"B8\" s=\"2\"/><c r=\"C8\" s=\"2\"/><c r=\"D8\" s=\"2\"/></row><row r=\"9\" spans=\"1:4\" x14ac:dyDescent=\"0.35\"><c r=\"B9\" s=\"2\"/><c r=\"C9\" s=\"2\"/><c r=\"D9\" s=\"2\"/></row><row r=\"10\" spans=\"1:4\" x14ac:dyDescent=\"0.35\"><c r=\"B10\" s=\"2\"/><c r=\"C10\" s=\"2\"/><c r=\"D10\" s=\"2\"/></row><row r=\"11\" spans=\"1:4\" x14ac:dyDescent=\"0.35\"><c r=\"B11\" s=\"2\"/><c r=\"C11\" s=\"2\"/><c r=\"D11\" s=\"2\"/></row><row r=\"12\" spans=\"1:4\" x14ac:dyDescent=\"0.35\"><c r=\"B12\" s=\"2\"/><c r=\"C12\" s=\"2\"/><c r=\"D12\" s=\"2\"/></row><row r=\"13\" spans=\"1:4\" x14ac:dyDescent=\"0.35\"><c r=\"B13\" s=\"2\"/><c r=\"C13\" s=\"2\"/><c r=\"D13\" s=\"2\"/></row><row r=\"14\" spans=\"1:4\" x14ac:dyDescent=\"0.35\"><c r=\"B14\" s=\"2\"/><c r=\"C14\" s=\"2\"/><c r=\"D14\" s=\"2\"/></row></sheetData><pageMargins left=\"0.7\" right=\"0.7\" top=\"0.75\" bottom=\"0.75\" header=\"0.3\" footer=\"0.3\"/></worksheet>"};
+  function dureeTexte(min) { return min === null || min === undefined ? '' : Math.floor(min / 60) + ':' + ('0' + (min % 60)).slice(-2); }
+  function pctTexte(x) { return x === null ? '–' : (Math.round(x * 1000) / 10).toString().replace('.', ',') + ' %'; }
+  Screens.midday = function () {
+    setHeader('Midday · ' + frDate(S.date), true);
+    render('<div id="mdbody" class="muted">Chargement…</div>');
+    chargerYard().then(dessinerMidday).catch(showError);
+  };
+  function dessinerMidday() {
+    var el = $('mdbody'); if (!el || !S.yard) return;
+    var m = calculerMidday(S.yard), edit = S.yard.peutGo;
+    var html = '<div id="mdbody"><div class="grid3" style="margin-bottom:12px">' + kpi(m.onTime, 'à l\'heure') + kpi(m.late, 'en retard', m.late > 0) + kpi(pctTexte(m.otd), 'OTD') + '</div>' +
+      '<p class="muted">Retard = route absente, ou arrivée en Waiting après l\'heure de Loading prévue et après le GO. Wave Out plan = Loading prévu + ' + MIDDAY_DUREE_LOADING + ' min.</p>' +
+      (m.lignes.length ? m.lignes.map(function (l, i) {
+        var g = S.yard.vagues.filter(function (x) { return x.vague === l.vague; })[0];
+        return '<article class="card mdvague"><div class="row"><b class="grow">' + esc(l.wave) + ' <span class="muted">(' + esc(l.vague) + ')</span></b>' +
+          '<span class="pill ' + (l.late ? 'y-WAITING' : 'y-LOADING') + '">' + l.onTime + ' à l\'heure · ' + l.late + ' en retard</span></div>' +
+          '<div class="mdgrille"><span>In plan <b>' + esc(l.inPlan || '–') + '</b></span><span>Actual in <b' + (l.retardGo ? ' style="color:var(--bad)"' : '') + '>' + esc(l.actualIn || '–') + '</b></span>' +
+          '<span>Out plan <b>' + esc(l.outPlan || '–') + '</b></span><span>Actual out <b>' + esc(l.actualOut || '–') + '</b></span><span>LAT <b>' + esc(dureeTexte(l.lat) || '–') + '</b></span></div>' +
+          caseDepart(g, 'mddep' + i) +
+          '<div class="mdissue">' + esc(l.issues) + '</div>' +
+          (edit ? '<label>Risques OTD</label><textarea id="mdr' + i + '" rows="2">' + esc(l.risques) + '</textarea>' +
+            '<label>Why (une ligne par pourquoi, 4 au plus)</label><textarea id="mdw' + i + '" rows="2">' + esc(l.why) + '</textarea>' +
+            '<label>Action Plan</label><input id="mda' + i + '" maxlength="400" value="' + esc(l.action) + '" autocomplete="off">' +
+            '<button class="btn small" style="margin-top:8px" onclick="App.middayNotes(' + i + ')">Enregistrer ' + esc(l.wave) + '</button>' + (g && g.midday && g.midday.enAttente ? ' ⏳' : '')
+            : (l.risques ? '<p><b>Risques OTD</b> : ' + esc(l.risques) + '</p>' : '') + (l.why ? '<p><b>Why</b> : ' + esc(l.why) + '</p>' : '') + (l.action ? '<p><b>Action</b> : ' + esc(l.action) + '</p>' : '')) +
+          '</article>';
+      }).join('') : '<div class="card">Aucune vague pour le ' + frDate(S.date) + '.</div>') +
+      (m.autres.routes ? '<div class="card"><b>Autres routes</b> (' + esc(m.autres.groupes.join(', ')) + ') : ' + m.autres.onTime + ' à l\'heure' + (m.autres.late ? ' · ' + m.autres.late + ' en retard' : '') + '</div>' : '') +
+      '<div class="grid2" style="margin-top:12px"><button class="btn" onclick="App.middayExcel()">Télécharger Midday.xlsx</button>' +
+      (edit && !demo ? '<button class="btn ghost" onclick="App.middaySlack()">Envoyer sur Slack AM</button>' : '<span></span>') + '</div></div>';
+    el.outerHTML = html;
+  }
+
+  // ----- Écriture du fichier .xlsx (modèle Midday + valeurs), sans bibliothèque : zip « stocké » (non compressé).
+  var CRC_TABLE = null;
+  function crc32(b) {
+    if (!CRC_TABLE) { CRC_TABLE = []; for (var n = 0; n < 256; n++) { var c = n; for (var k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; CRC_TABLE[n] = c >>> 0; } }
+    var x = 0xFFFFFFFF; for (var i = 0; i < b.length; i++) x = CRC_TABLE[(x ^ b[i]) & 0xFF] ^ (x >>> 8);
+    return (x ^ 0xFFFFFFFF) >>> 0;
+  }
+  function zipStocke(fichiers) {   // fichiers : [{ nom, data: Uint8Array }]
+    var enc = new TextEncoder(), parts = [], central = [], pos = 0, d = new Date();
+    var heure = (d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1), jour = ((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate();
+    function entete(sig, taille) { var b = new DataView(new ArrayBuffer(taille)); b.setUint32(0, sig, true); return b; }
+    fichiers.forEach(function (f) {
+      var nom = enc.encode(f.nom), crc = crc32(f.data), h = entete(0x04034b50, 30);
+      h.setUint16(4, 20, true); h.setUint16(6, 0x0800, true); h.setUint16(8, 0, true); h.setUint16(10, heure, true); h.setUint16(12, jour, true);
+      h.setUint32(14, crc, true); h.setUint32(18, f.data.length, true); h.setUint32(22, f.data.length, true); h.setUint16(26, nom.length, true); h.setUint16(28, 0, true);
+      var c = entete(0x02014b50, 46);
+      c.setUint16(4, 20, true); c.setUint16(6, 20, true); c.setUint16(8, 0x0800, true); c.setUint16(10, 0, true); c.setUint16(12, heure, true); c.setUint16(14, jour, true);
+      c.setUint32(16, crc, true); c.setUint32(20, f.data.length, true); c.setUint32(24, f.data.length, true); c.setUint16(28, nom.length, true); c.setUint32(42, pos, true);
+      parts.push(new Uint8Array(h.buffer), nom, f.data); central.push(new Uint8Array(c.buffer), nom);
+      pos += 30 + nom.length + f.data.length;
+    });
+    var tailleCentrale = central.reduce(function (a, b) { return a + b.length; }, 0), fin = entete(0x06054b50, 22);
+    fin.setUint16(8, fichiers.length, true); fin.setUint16(10, fichiers.length, true); fin.setUint32(12, tailleCentrale, true); fin.setUint32(16, pos, true);
+    return new Blob(parts.concat(central, [new Uint8Array(fin.buffer)]), { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+  }
+  function xmlEsc(t) { return String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, ''); }
+  // Remplace la cellule « ref » de la feuille en gardant son style (s="…").
+  function ecrireCellule(xml, ref, v) {
+    var re = new RegExp('<c r="' + ref + '"([^>]*?)(/>|>[\\s\\S]*?</c>)'), m = xml.match(re);
+    if (!m) return xml;
+    var st = (m[1].match(/ s="\d+"/) || [''])[0], c;
+    if (v === null || v === undefined || v === '') c = '<c r="' + ref + '"' + st + '/>';
+    else if (typeof v === 'number') c = '<c r="' + ref + '"' + st + '><v>' + v + '</v></c>';
+    else c = '<c r="' + ref + '"' + st + ' t="inlineStr"><is><t xml:space="preserve">' + xmlEsc(v) + '</t></is></c>';
+    return xml.replace(re, function () { return c; });
+  }
+  function fractionJour(h) { var x = yardMin(h); return x === null ? '' : x / 1440; }
+  function classeurMidday(m) {
+    var f = JSON.parse(JSON.stringify(MIDDAY_MODELE)), feuille = f['xl/worksheets/sheet1.xml'], cols = 'BCDEFGHIJKLMNO';
+    var lignes = m.lignes.slice(0, 8);
+    for (var i = 0; i < 8; i++) {
+      var l = lignes[i], r = 5 + i, why = l ? l.why.split('\n').filter(function (x) { return x.trim(); }) : [];
+      if (why.length > 4) why = why.slice(0, 3).concat([why.slice(3).join(' · ')]);
+      var v = l ? [fractionJour(l.inPlan), fractionJour(l.actualIn), fractionJour(l.outPlan), fractionJour(l.actualOut), l.lat === null ? '' : l.lat / 1440,
+        l.onTime, l.late, l.issues, l.risques, why[0] || '', why[1] || '', why[2] || '', why[3] || '', l.action] : ['', '', '', '', '', '', '', '', '', '', '', '', '', ''];
+      feuille = ecrireCellule(feuille, 'A' + r, l ? l.wave : '');
+      for (var k = 0; k < cols.length; k++) feuille = ecrireCellule(feuille, cols[k] + r, v[k]);
+    }
+    var autres = m.autres.onTime, autresLate = m.autres.late;
+    m.lignes.slice(8).forEach(function (l) { autres += l.onTime; autresLate += l.late; });   // au-delà de 8 vagues : dans « Autres routes »
+    feuille = ecrireCellule(feuille, 'G13', autres);
+    feuille = ecrireCellule(feuille, 'H13', autresLate);
+    f['xl/worksheets/sheet1.xml'] = feuille;
+    var enc = new TextEncoder();
+    return zipStocke(Object.keys(f).sort(function (a, b) { return a === '[Content_Types].xml' ? -1 : b === '[Content_Types].xml' ? 1 : a < b ? -1 : 1; })
+      .map(function (nom) { return { nom: nom, data: enc.encode(f[nom]) }; }));
+  }
+  function exporterMidday() {
+    if (!MIDDAY_MODELE) throw new Error('Modèle Midday absent de cette version.');
+    var m = calculerMidday(S.yard), blob = classeurMidday(m);
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'Midday Peak ' + S.yard.date.split('-').reverse().join('.') + '.xlsx';
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(function () { URL.revokeObjectURL(a.href); }, 30000);
+    return m;
   }
   // ------------------------------------------------------------ actions
   var App = window.App = {
@@ -3686,6 +3972,29 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
     annulerYard: function (id) {
       if (!confirm('Annuler ce signalement ?')) return;
       api('annulerYard', { date: S.date, id: id }).then(function () { flash('Annulé'); return chargerYard(true); }).then(function () { if (S.current.screen === 'yard') dessinerTableauYard(); }).catch(showError);
+    },
+    yardDepart: function (vague, id) {
+      var v = ($(id) && $(id).value || '').trim(), m = v.match(/^(\d{1,2}):(\d{2})/), h = m ? Number(m[1]) + ':' + m[2] : '';
+      var g = S.yard && S.yard.vagues.filter(function (x) { return x.vague === vague; })[0]; if (!g || !g.go) return;
+      if (h && yardMin(h) < yardMin(g.go.heure)) return flash('Le départ (' + h + ') est avant le GO Loading (' + g.go.heure + ')', 'warn');
+      if ((g.depart ? g.depart.heure : '') === h) return flash(h ? 'Départ déjà enregistré à ' + h : 'Aucune heure saisie', 'warn');
+      envoyerYard('yardDepart', { vague: vague, depart: h }, vague + ' : départ réel ' + (h || 'effacé'));
+      flash(h ? '✔ Départ ' + vague + ' à ' + h : 'Départ effacé', 'ok');
+      redessinerYard();
+    },
+    middayNotes: function (i) {
+      var l = calculerMidday(S.yard).lignes[i]; if (!l) return;
+      envoyerYard('yardMidday', { vague: l.vague, risques: $('mdr' + i).value.trim(), why: $('mdw' + i).value.trim(), plan: $('mda' + i).value.trim() }, 'Midday ' + l.wave);
+      flash('✔ ' + l.wave + ' enregistrée', 'ok');
+      redessinerYard();
+    },
+    middayExcel: function () {
+      try { exporterMidday(); } catch (e) { showError(e); }
+    },
+    middaySlack: function () {
+      if (fileEnvoi().some(function (o) { return /^yard/.test(o.action) && o.etat !== 'erreur'; })) return flash('Envoi en cours : réessayez dans quelques secondes', 'warn');
+      if (!confirm('Envoyer le Midday du ' + frDate(S.date) + ' dans le salon AM ?')) return;
+      api('yardMiddaySlack', { date: S.date }).then(function () { flash('Midday envoyé sur Slack'); }).catch(showError);
     },
     exportYard: function () { exporterYard().catch(function () { flash('Export impossible : connexion nécessaire pour charger Excel', 'bad'); }); },
     recapYardSlack: function () {
