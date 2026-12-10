@@ -1691,10 +1691,39 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
 <script>
 (function () {
   'use strict';
-  var VERSION = '2.5.2';
+  var VERSION = '2.5.3';
   var SITE = THEME.site;
   // Stations proposées. Seule la station configurée (SITE) a ses données ; les autres affichent un message d'attente.
   var STATIONS = [SITE, 'DWV7 · Bourges'];
+
+  // Photo du QR : lecture de la photo entière, puis, si le QR est petit dans l'image (photo prise de loin),
+  // lecture de morceaux de la photo (grilles 2×2 puis 3×3 qui se chevauchent).
+  function essaiPhotoQr(fichier) {
+    var l = new Html5Qrcode('qrPhotoLecteur', { verbose: false, formatsToSupport: [0] });
+    return l.scanFile(fichier, false).then(function (t) { try { l.clear(); } catch (e) {} return t; },
+      function (e) { try { l.clear(); } catch (x) {} throw e; });
+  }
+  function lirePhotoQr(f) {
+    return essaiPhotoQr(f).catch(function () {
+      if (!window.createImageBitmap) throw new Error('QR non lu');
+      return createImageBitmap(f).then(function (img) {
+        var s = Math.min(1, 1600 / Math.max(img.width, img.height)), W = img.width * s, H = img.height * s, zones = [];
+        [2, 3].forEach(function (n) {
+          var cw = W * 2 / (n + 1), ch = H * 2 / (n + 1);
+          for (var i = 0; i < n; i++) for (var j = 0; j < n; j++) zones.push([i * cw / 2, j * ch / 2, cw, ch]);
+        });
+        return zones.reduce(function (p, z) {
+          return p.catch(function () {
+            var c = document.createElement('canvas'); c.width = Math.round(z[2]); c.height = Math.round(z[3]);
+            c.getContext('2d').drawImage(img, z[0] / s, z[1] / s, z[2] / s, z[3] / s, 0, 0, c.width, c.height);
+            return new Promise(function (ok) { c.toBlob(ok, 'image/jpeg', 0.92); }).then(function (b) {
+              return essaiPhotoQr(new File([b], 'qr.jpg', { type: 'image/jpeg' }));
+            });
+          });
+        }, Promise.reject(new Error('QR non lu')));
+      });
+    });
+  }
   var COUL = COULEURS.slice();
   var ZONES_LIB = { EN_ROUTE: 'En route', STAGING: 'Staging (rolls)', DISPONIBLE: 'À disposition', NEUF: 'Neufs emballés', RETIRE: 'Retirés (abîmés)' };
   var STATUT_LIB = { A_PREPARER: 'À préparer', EN_ROUTE: 'En route', COMPLET: 'Complet', ECART: 'Écart', RETOUR_EN_COURS: 'Retour en cours' };
@@ -3242,12 +3271,9 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
       if (!window.Html5Qrcode) return flash('Module de scan non chargé (réseau ?)', 'bad');
       if (S.scanner) { stopScanner(); if ($('camBtn')) $('camBtn').textContent = '📷 Démarrer le scan'; }
       flash('Lecture de la photo…');
-      var lecteur = new Html5Qrcode('qrPhotoLecteur', { verbose: false, formatsToSupport: [0] });
-      lecteur.scanFile(f, false).then(function (txt) {
-        try { lecteur.clear(); } catch (e) {}
+      lirePhotoQr(f).then(function (txt) {
         if (S.onScan) S.onScan(txt); else if (S.scan) addBag(txt, 'SCAN');
       }, function () {
-        try { lecteur.clear(); } catch (e) {}
         flash('QR non lu sur la photo. Reprenez-la plus près et nette, ou tapez le grand numéro.', 'warn'); bip('doublon');
       });
     },
