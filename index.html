@@ -12,7 +12,7 @@
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <link rel="icon" type="image/svg+xml" href="logo/icon-mytendron.svg">
 <link rel="icon" type="image/png" href="icon-192.png">
-<title>MyTendron Logistique</title>
+<title>My Tendron Logistique</title>
 <script>
 /* ======================================================================
    RÉGLAGE UNIQUE : collez entre les guillemets l'adresse de votre
@@ -22,7 +22,7 @@ var API_URL = "https://script.google.com/macros/s/AKfycbxX45Vv0T1OE8de8f8ieRINUm
 
 /* Configuration de la charte et du libellé de la station. */
 var THEME = {
-  nom: 'MyTendron Logistique',
+  nom: 'My Tendron Logistique',
   site: 'DWV9 · Tours',
   principale: '#202126',
   accent: '#A8451C',
@@ -195,7 +195,7 @@ var THEME = {
 <div id="demoBanner" class="demo hidden">MODE DÉMO : données enregistrées seulement sur cet appareil</div>
 <header>
   <button id="backBtn" class="hidden" aria-label="Retour" onclick="App.back()">‹</button>
-  <h1 id="title" tabindex="-1">MyTendron Logistique</h1>
+  <h1 id="title" tabindex="-1">My Tendron Logistique</h1>
   <button id="netBtn" class="net hidden" onclick="App.go('file')"></button>
   <button id="refreshBtn" class="hidden" aria-label="Actualiser" onclick="App.refresh()">↻</button>
 </header>
@@ -436,19 +436,23 @@ function createCore(store, opts) {
       // Départ compté à la main : les sacs comptés en plus sous une autre couleur viennent en déduction des manquants
       // comptés ; si tout le départ a été compté (aucun QR, ex. caméra en panne), les sacs scannés au retour aussi.
       // Sinon, un retour scanné après un départ compté créerait de faux écarts. Même couleur d'abord, puis les autres.
+      var surplus = {};
+      Object.keys(couleurs).forEach(function (c) { var x = (r.retourCompte[c] || 0) - (r.departCompte[c] || 0); if (x > 0) surplus[c] = x; });
+      if (!r.departQr.length) r.horsListeQr.forEach(function (x) { var c = s(x.couleur) || 'inconnue'; surplus[c] = (surplus[c] || 0) + 1; });
       if (manqC > 0) {
-        var surplus = {};
-        Object.keys(couleurs).forEach(function (c) { var x = (r.retourCompte[c] || 0) - (r.departCompte[c] || 0); if (x > 0) surplus[c] = x; });
-        if (!r.departQr.length) r.horsListeQr.forEach(function (x) { var c = s(x.couleur) || 'inconnue'; surplus[c] = (surplus[c] || 0) + 1; });
         var deduire = function (c, k) { var q = Math.min(k, r.manquantsCompte[c] || 0); if (q) { r.manquantsCompte[c] -= q; manqC -= q; if (!r.manquantsCompte[c]) delete r.manquantsCompte[c]; } return q; };
         Object.keys(surplus).forEach(function (c) { surplus[c] -= deduire(c, surplus[c]); });
         Object.keys(surplus).forEach(function (c) {
           Object.keys(r.manquantsCompte).forEach(function (m) { if (surplus[c] > 0) surplus[c] -= deduire(m, surplus[c]); });
         });
       }
+      // Bags supp (v2.5.6, en test) : sacs sans couleur partis en plus. Ils reviennent comme sacs « en trop » au retour
+      // (scannés hors liste ou comptés au-delà du départ) ; ce qui n'est pas revenu compte en manquants.
+      var enTrop = Object.keys(surplus).reduce(function (a, c) { return a + Math.max(0, surplus[c]); }, 0) + (r.departQr.length ? r.horsListeQr.length : 0);
+      r.manquantsBagsSupp = Math.max(0, r.bags_supp - enTrop);
       r.nbDepart = r.departQr.length + depC;
       r.nbRetour = r.retourQr.length + retC;
-      r.nbManquants = r.manquantsQr.length + manqC;
+      r.nbManquants = r.manquantsQr.length + manqC + r.manquantsBagsSupp;
       // Une route n'est jugée (écart ou complet) qu'une fois son retour déclaré terminé :
       // un retour scanné à moitié ne doit pas créer de faux manquants.
       if (r.nbDepart === 0) r.statut = 'A_PREPARER';
@@ -938,7 +942,7 @@ function createCore(store, opts) {
     if (j === dernier) {
       if (lireParam('inventaire_cloture_' + mois, null)) return '';
       return ':bell: *Rappel : inventaire mensuel des matériels et des sacs de ' + moisLib(mois) + '* à faire ce soir.\n' +
-        'App MyTendron Logistique → *Matériels · inventaire mensuel* → saisir chaque équipement et les sacs par zone → *Enregistrer* → *Clôturer l\'inventaire*. Le rapport arrivera ici.';
+        'App My Tendron Logistique → *Matériels · inventaire mensuel* → saisir chaque équipement et les sacs par zone → *Enregistrer* → *Clôturer l\'inventaire*. Le rapport arrivera ici.';
     }
     if (j === 2) {
       var pm = new Date(Date.UTC(y, m - 2, 1)), mp = pm.getUTCFullYear() + '-' + ('0' + (pm.getUTCMonth() + 1)).slice(-2);
@@ -1176,7 +1180,7 @@ function createCore(store, opts) {
       parDsp: ec.parDsp, parChauffeur: ec.parChauffeur.slice(0, 30),
       bagsSuppParRoute: day.routes.filter(function (r) { return r.bags_supp > 0; }).map(function (r) { return { route: r.route, n: r.bags_supp, dsp: r.dsp }; }),
       ecarts: ecart.map(function (r) { return { route: r.route, dsp: r.dsp, chauffeur: r.chauffeur, n: r.nbManquants,
-        qrs: r.manquantsQr.map(function (m) { return m.qr; }), sansQr: r.manquantsCompte }; })
+        qrs: r.manquantsQr.map(function (m) { return m.qr; }), sansQr: r.manquantsCompte, bagsSupp: r.manquantsBagsSupp || 0 }; })
     };
   }
   function enregistrerCloture(date) {
@@ -1301,7 +1305,7 @@ function createCore(store, opts) {
   function testSlack(req) {
     var me = auth(req, 'admin'), canal = canalSlack(req);
     if (!opts.slack || !opts.slack.get(canal)) throw err('Aucun lien Slack configuré' + (canal ? ' pour le ' + NOMS_CANAUX[canal].split(',')[0] + '.' : '.'));
-    var ok = opts.slack.envoyer('✅ Test de l\'app Sacs My Tendron' + (canal ? ' (' + NOMS_CANAUX[canal] + ')' : '') + ', envoyé par ' + me.nom + '.', canal);
+    var ok = opts.slack.envoyer('✅ Test de l\'app My Tendron Logistique' + (canal ? ' (' + NOMS_CANAUX[canal] + ')' : '') + ', envoyé par ' + me.nom + '.', canal);
     if (!ok) throw err('Slack a refusé le message : vérifiez le lien.');
     return { ok: true };
   }
@@ -1691,7 +1695,7 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
 <script>
 (function () {
   'use strict';
-  var VERSION = '2.5.5';
+  var VERSION = '2.5.6';
   var SITE = THEME.site;
   // Stations proposées. Seule la station configurée (SITE) a ses données ; les autres affichent un message d'attente.
   var STATIONS = [SITE, 'DWV7 · Bourges'];
@@ -2419,7 +2423,7 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
       if (tab === 'routes') {
         html += '<div class="card"><table><tr><th>Route</th><th>Chauffeur</th><th>DSP</th><th class="num">Partis</th><th class="num">Manq.</th></tr>' +
           (enEcart.length ? enEcart.map(function (r) {
-            var det = r.manquantsQr.map(function (m) { return m.qr; }).concat(Object.keys(r.manquantsCompte).map(function (c) { return r.manquantsCompte[c] + ' ' + c + ' sans QR'; }));
+            var det = r.manquantsQr.map(function (m) { return m.qr; }).concat(Object.keys(r.manquantsCompte).map(function (c) { return r.manquantsCompte[c] + ' ' + c + ' sans QR'; })).concat(r.manquantsBagsSupp ? [r.manquantsBagsSupp + ' bags supp'] : []);
             return '<tr><td><b>' + esc(r.route) + '</b></td><td>' + esc(r.chauffeur) + '<br><span class="muted">' + esc(det.join(', ')) + '</span></td><td>' + esc(r.dsp) + '</td><td class="num">' + r.nbDepart + '</td><td class="num" style="color:var(--bad)"><b>' + r.nbManquants + '</b></td></tr>';
           }).join('') : '<tr><td colspan="5" class="muted">Aucun écart sur les routes au retour terminé.</td></tr>') + '</table></div>';
       } else if (tab === 'chauffeurs') {
@@ -3461,7 +3465,7 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
       var d = S.day, lignes = [['Date', 'DSP', 'Route', 'Chauffeur', 'Vague', 'Sacs partis', 'Sacs rentrés', 'Sacs manquants', 'Détail', 'Bags supp']];
       d.routes.filter(function (r) { return r.statut === 'ECART'; }).sort(function (a, b) { return a.dsp.localeCompare(b.dsp) || a.route.localeCompare(b.route, undefined, { numeric: true }); })
         .forEach(function (r) {
-          var det = r.manquantsQr.map(function (m) { return m.qr; }).concat(Object.keys(r.manquantsCompte).map(function (c) { return r.manquantsCompte[c] + ' ' + c + ' sans QR'; }));
+          var det = r.manquantsQr.map(function (m) { return m.qr; }).concat(Object.keys(r.manquantsCompte).map(function (c) { return r.manquantsCompte[c] + ' ' + c + ' sans QR'; })).concat(r.manquantsBagsSupp ? [r.manquantsBagsSupp + ' bags supp'] : []);
           lignes.push([frDate(S.date), r.dsp, r.route, r.chauffeur, r.vague, r.nbDepart, r.nbRetour, r.nbManquants, det.join(' / '), r.bags_supp]);
         });
       telecharger(lignes, 'ecarts-sacs-' + S.date + '.csv');
