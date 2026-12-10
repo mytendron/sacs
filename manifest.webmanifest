@@ -1,7 +1,7 @@
 {
-  "name": "MyTendron Logistique",
+  "name": "My Tendron Logistique",
   "short_name": "MyT Log",
-  "description": "MyTendron Logistique : suivi des sacs de livraison, stock et inventaire des matériels",
+  "description": "My Tendron Logistique : outils de la station (sacs de livraison, yard, stock, inventaire des matériels)",
   "lang": "fr",
   "start_url": "./index.html",
   "scope": "./",
