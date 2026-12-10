@@ -1691,7 +1691,7 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
 <script>
 (function () {
   'use strict';
-  var VERSION = '2.5.4';
+  var VERSION = '2.5.5';
   var SITE = THEME.site;
   // Stations proposées. Seule la station configurée (SITE) a ses données ; les autres affichent un message d'attente.
   var STATIONS = [SITE, 'DWV7 · Bourges'];
@@ -1929,7 +1929,9 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
       S.day = appliquerEnAttente(recente.d);
       return Promise.resolve(S.day);
     }
+    var debut = Date.now();
     return api('getDay', { date: date }).then(function (d) {
+      if (S.derniereEcriture && S.derniereEcriture > debut && S.date === date) return loadDay(true);   // envoi confirmé pendant la lecture : relire
       var heure = Date.now();
       try {
         LS.setItem(dayKey(date), JSON.stringify({ t: heure, d: d }));
@@ -2009,6 +2011,8 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
         flash('Confirmé par ' + SITE.split(' · ')[0] + ' · ' + op.payload.route, 'confirmed');
       }
       ecrireFile(fileEnvoi().filter(function (o) { return o.id !== op.id; }));
+      S.derniereEcriture = Date.now();
+      confirmerDansJour(op);
       if (/^yard/.test(op.action)) apresEnvoiYard();
       if (res && res.dejaSortis && res.dejaSortis.length) {
         flash(res.dejaSortis.length + ' sac(s) déjà sorti(s) sur une autre route : ' + res.dejaSortis.map(function (d) { return d.qr + ' (' + d.route + ')'; }).join(', '), 'alerte');
@@ -2030,6 +2034,20 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
         synchroniser();
       }
     });
+  }
+  // Envoi accepté : les sacs de cet envoi ne sont plus « en attente » à l'écran.
+  function confirmerDansJour(op) {
+    var p = op.payload, d = S.day;
+    if (!d || d.date !== p.date) return;
+    var r = (d.routes || []).filter(function (x) { return x.route === p.route; })[0];
+    if (!r) return;
+    if (op.action === 'saveMouvements') {
+      var qrs = {}; (p.sacs || []).forEach(function (x) { qrs[x.qr] = 1; });
+      (p.type === 'DEPART' ? r.departQr : r.retourQr).forEach(function (x) { if (qrs[x.qr]) delete x.enAttente; });
+    }
+    var reste = fileEnvoi().some(function (o) { return o.payload && o.payload.date === p.date && o.payload.route === p.route && o.etat !== 'erreur'; });
+    if (!reste) delete r.enAttente;
+    if (S.scan && S.scan.route === r) redessinerDeja();
   }
   function majOp(id, champs) { ecrireFile(fileEnvoi().map(function (o) { return o.id === id ? Object.assign(o, champs) : o; })); }
   function drawNet() {
@@ -2220,7 +2238,7 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
     render(
       '<div class="card mt-scan-head"><div class="row"><div class="grow"><b>' + esc(r.chauffeur || '(chauffeur non renseigné)') + '</b><br><span class="muted">' + esc(r.dsp) + ' · ' + esc(r.vague) + (r.arrivee_loading ? ' · loading ' + esc(r.arrivee_loading) : '') + '</span></div>' +
       '<span class="pill p-' + r.statut + '">' + STATUT_LIB[r.statut] + '</span></div>' +
-      (dep ? '' : '<div class="muted" style="margin-top:8px">Partis : <b>' + r.nbDepart + '</b> · Déjà rentrés : <b>' + r.nbRetour + '</b></div>' +
+      (dep ? '' : '<div class="muted" style="margin-top:8px">Partis : <b>' + (r.nbDepart + (r.bags_supp || 0)) + '</b>' + (r.bags_supp ? ' (dont ' + r.bags_supp + ' bags supp)' : '') + ' · Déjà rentrés : <b>' + r.nbRetour + '</b></div>' +
         (r.retourFini ? '<div style="margin-top:8px"><b>' + (r.enAttente ? 'Fin de retour en cours de synchronisation' : 'Retour terminé') + '</b>' +
           (role('manager') ? ' <button class="btn small ghost" onclick="App.rouvrirRetour()">Rouvrir le retour</button>' : '') + '</div>' : '')) + '</div>' +
       '<div id="scanSync" class="mt-sync hidden" role="status"></div>' +
@@ -2237,10 +2255,7 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
         : '<div class="card"><div class="counter"><span><b>Bags supp</b><br><span class="muted">sacs ajoutés quand tout est plein</span></span><span class="row"><button onclick="App.bagSupp(-1)">−</button><output id="bsupp">' + r.bags_supp + '</output><button onclick="App.bagSupp(1)">+</button></span></div></div>') : '') +
       '<h2>À envoyer (<span id="nPend">0</span>)</h2><div id="pending" class="list"></div>' +
       (dep ? '' : '<h2>Sacs encore attendus</h2><div id="attendus"></div>') +
-      '<h2>Déjà enregistrés (' + deja.length + ')</h2><div class="list">' + (deja.length ? deja.map(function (x) {
-        return '<div class="item"><span class="dot c-' + esc(x.couleur || 'inconnue') + '"></span><span class="grow">' + esc(x.qr) + ' <span class="muted">' + (x.mode === 'MANUEL' ? 'saisi' : '') + (x.enAttente ? ' · ⏳ envoi en attente' : '') + '</span></span>' +
-          (peutAnnuler(x) ? '<button class="x" title="Annuler" onclick="App.cancelMv(\'' + jsq(x.id) + '\')">✕</button>' : '') + '</div>';
-      }).join('') : '<div class="item muted">Aucun</div>') + '</div>'
+      '<div id="dejaBloc">' + htmlDeja(deja) + '</div>'
     );
     $('manQr').addEventListener('keydown', function (e) { if (e.key === 'Enter') App.addManual(); });
     if (S.date !== today()) $('view').insertAdjacentHTML('afterbegin', '<div class="bandeau-date">Journée du ' + frDate(S.date) + ' (pas aujourd\'hui)</div>');
@@ -2248,20 +2263,35 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
     // La caméra démarre seule (réglable : « Caméra auto » sur l'accueil), sauf sur iPhone : au toucher seulement
     if (camAuto()) setTimeout(function () { if (S.current && S.current.screen === 'scan' && !S.scanner) App.toggleCam(); }, 150);
   };
+  // Liste « Déjà enregistrés » : redessinée seule quand le serveur confirme un envoi (sans couper la caméra).
+  function htmlDeja(deja) {
+    return '<h2>Déjà enregistrés (' + deja.length + ')</h2><div class="list">' + (deja.length ? deja.map(function (x) {
+      return '<div class="item"><span class="dot c-' + esc(x.couleur || 'inconnue') + '"></span><span class="grow">' + esc(x.qr) + ' <span class="muted">' + (x.mode === 'MANUEL' ? 'saisi' : '') + (x.enAttente ? ' · ⏳ envoi en attente' : '') + '</span></span>' +
+        (peutAnnuler(x) ? '<button class="x" title="Annuler" onclick="App.cancelMv(\'' + jsq(x.id) + '\')">✕</button>' : '') + '</div>';
+    }).join('') : '<div class="item muted">Aucun</div>') + '</div>';
+  }
+  function redessinerDeja() {
+    var sc = S.scan, el = $('dejaBloc');
+    if (!sc || !el || !S.current || S.current.screen !== 'scan') return;
+    el.innerHTML = htmlDeja(sc.mode === 'DEPART' ? sc.route.departQr : sc.route.retourQr);
+    drawCompteur(); drawRecap();
+  }
   // Compteur bien visible : roll 1 (9 sacs), roll oversize (1 à 3), au-delà = bags supp probables.
   function drawCompteur() {
     var sc = S.scan, el = $('compteurCard'); if (!el) return;
     var nbC = 0; Object.keys(sc.comptages).forEach(function (k) { nbC += sc.comptages[k] || 0; });
     var c = sc.route.departCompte, dejaC = 0; Object.keys(sc.mode === 'DEPART' ? sc.route.departCompte : sc.route.retourCompte).forEach(function (k) { dejaC += (sc.mode === 'DEPART' ? sc.route.departCompte : sc.route.retourCompte)[k]; });
     var total = sc.sacs.length + nbC + (sc.mode === 'DEPART' ? sc.route.departQr.length : sc.route.retourQr.length) + dejaC;
+    var bs = sc.route.bags_supp || 0;   // bags supp : comptés dans le total de la route
     if (sc.mode === 'DEPART') {
+      total += bs;
       var r1 = Math.min(total, 9), ov = Math.max(0, total - 9);
-      el.innerHTML = '<div class="compteur"><b>' + total + '</b><span class="muted">sac' + (total > 1 ? 's' : '') + ' sur cette route</span></div>' +
+      el.innerHTML = '<div class="compteur"><b>' + total + '</b><span class="muted">sac' + (total > 1 ? 's' : '') + ' sur cette route' + (bs ? ' (dont ' + bs + ' bags supp)' : '') + '</span></div>' +
         '<div class="jauge"><i style="width:' + (r1 / 12 * 100) + '%"></i><i class="ov" style="width:' + (Math.min(ov, 3) / 12 * 100) + '%"></i></div>' +
         '<div class="muted" style="margin-top:6px">Roll 1 : <b>' + r1 + ' / 9</b> · Oversize : <b>' + Math.min(ov, 3) + ' / 3</b>' + (ov > 3 ? ' · <b style="color:var(--accent)">+' + (ov - 3) + ' : bags supp ?</b>' : '') + '</div>';
     } else {
-      var att = sc.route.nbDepart;
-      el.innerHTML = '<div class="compteur"><b>' + total + ' / ' + att + '</b><span class="muted">rentrés</span></div>' +
+      var att = sc.route.nbDepart + bs;
+      el.innerHTML = '<div class="compteur"><b>' + total + ' / ' + att + '</b><span class="muted">rentrés' + (bs ? ' (partis dont ' + bs + ' bags supp)' : '') + '</span></div>' +
         '<div class="jauge"><i style="width:' + (att ? Math.min(100, total / att * 100) : 0) + '%"></i></div>';
     }
   }
@@ -2296,6 +2326,8 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
         (dep ? (sansQr[c] ? 'dont ' + sansQr[c] + ' sans QR' : '') : (sansQr[c] ? 'dont ' + sansQr[c] + ' sans QR · ' : '') + 'rentrés / partis') +
         (p ? ' <span class="aenv">+' + p + ' à envoyer</span>' : '') + '</span></div>';
     }).join('');
+    var bs = dep ? r.bags_supp || 0 : 0;
+    if (bs) { lignes += '<div class="ligne"><span class="coul">Bags supp</span><b class="nb">' + bs + '</b><span class="det">sacs ajoutés</span></div>'; tE += bs; }
     var corrigeable = Object.keys(sansQr).some(function (c) { return sansQr[c] > 0; });
     el.innerHTML = '<b>Récap de la route par couleur</b>' +
       (lignes ? lignes + '<div class="ligne total"><span class="coul">Total</span><b class="nb">' + tE + (dep ? '' : ' / ' + tA) + '</b><span class="det">' +
@@ -3134,9 +3166,9 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
       S.routesVisibles = rs;
       $('rlist').className = 'list';
       $('rlist').innerHTML = rs.length ? rs.map(function (r) {
-        var info = dep ? (r.nbDepart ? r.nbDepart + ' sacs' : '') : (r.nbDepart ? r.nbRetour + ' / ' + r.nbDepart : 'non parti');
+        var info = dep ? (r.nbDepart || r.bags_supp ? (r.nbDepart + (r.bags_supp || 0)) + ' sacs' : '') : (r.nbDepart ? r.nbRetour + ' / ' + r.nbDepart : 'non parti');
         return '<button type="button" class="item mt-route-row" onclick="App.openScan(\'' + jsq(r.route) + '\')"><span class="route-code">' + esc(r.route) + '</span>' +
-          '<span class="grow">' + esc(r.chauffeur || '—') + '<br><span class="muted">' + esc(r.dsp) + ' · ' + esc(r.vague) + (info ? ' · ' + info : '') + (r.bags_supp ? ' · ' + r.bags_supp + ' supp' : '') + (r.enAttente ? ' · ⏳ envoi en attente' : '') + badgeYard(r) + '</span></span>' +
+          '<span class="grow">' + esc(r.chauffeur || '—') + '<br><span class="muted">' + esc(r.dsp) + ' · ' + esc(r.vague) + (info ? ' · ' + info : '') + (r.bags_supp ? (dep ? ' (dont ' : ' · ') + r.bags_supp + ' supp' + (dep ? ')' : '') : '') + (r.enAttente ? ' · ⏳ envoi en attente' : '') + badgeYard(r) + '</span></span>' +
           '<span class="pill p-' + r.statut + '">' + (r.statut === 'ECART' ? r.nbManquants + ' manq.' : STATUT_LIB[r.statut]) + '</span></button>';
       }).join('') : '<div class="item muted">Aucune route.</div>';
     },
@@ -3333,7 +3365,7 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
     bagSupp: function (d) {
       var r = S.scan.route, v = Math.max(0, r.bags_supp + d);
       mettreEnFile('setBagsSupp', { date: S.date, route: r.route, valeur: v }, 'Bags supp ' + r.route + ' = ' + v);
-      r.bags_supp = v; $('bsupp').textContent = v;
+      r.bags_supp = v; $('bsupp').textContent = v; drawCompteur(); drawRecap();
     },
     sendScan: function (terminer) {
       var sc = S.scan;
