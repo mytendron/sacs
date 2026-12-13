@@ -1853,7 +1853,7 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
 <script>
 (function () {
   'use strict';
-  var VERSION = '2.6.0';
+  var VERSION = '2.6.1';
   var SITE = THEME.site;
   // Stations proposées. Seule la station configurée (SITE) a ses données ; les autres affichent un message d'attente.
   var STATIONS = [SITE, 'DWV7 · Bourges'];
@@ -1990,27 +1990,82 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
     return demoCore;
   }
 
-  function api(action, payload, silent) {
-    var req = Object.assign({ action: action, token: LS.getItem('sacs_token') || '' }, payload || {});
-    if (!silent) $('spinner').classList.remove('hidden');
+  // Voile « Chargement… » : compteur partagé. Une lecture silencieuse ne le touche jamais,
+  // et la fin d'une action ne retire pas le voile d'une autre action encore en cours.
+  var voileActif = 0;
+  function voileOn() { voileActif++; $('spinner').classList.remove('hidden'); }
+  function voileOff() { voileActif = Math.max(0, voileActif - 1); if (!voileActif) $('spinner').classList.add('hidden'); }
+  var LECTURES = /^(getDay|getJournal|getMateriel|listUsers|login|getStats|getStock|getRapport|getInventaire|listQr|getYard)$/;
+
+  // opts (facultatif) : { delai: ms } -> au-delà, la demande est abandonnée et l'erreur porte delai: true.
+  function api(action, payload, silent, opts) {
+    opts = opts || {};
+    var jeton = LS.getItem('sacs_token') || '';
+    var req = Object.assign({ action: action, token: jeton }, payload || {});
+    if (!silent) voileOn();
+    var ctrl = opts.delai && typeof AbortController === 'function' ? new AbortController() : null, minuteur = null, depasse = false;
     var p;
     if (demo) {
       p = new Promise(function (ok) { setTimeout(function () { ok(demoBackend().handle(req, function (f) { return f(); })); }, 120); });
     } else {
-      p = fetch(apiUrl, { method: 'POST', body: JSON.stringify(req), redirect: 'follow' })
+      p = fetch(apiUrl, { method: 'POST', body: JSON.stringify(req), redirect: 'follow', signal: ctrl ? ctrl.signal : undefined })
         .then(function (r) { return r.json(); })
         .catch(function () { return { ok: false, error: 'Pas de connexion au serveur. Vérifiez le réseau et réessayez.', reseau: true }; });
     }
+    if (opts.delai) {
+      p = Promise.race([p, new Promise(function (ok) {
+        minuteur = setTimeout(function () { depasse = true; if (ctrl) ctrl.abort(); ok(null); }, opts.delai);
+      })]);
+    }
     return p.then(function (res) {
-      $('spinner').classList.add('hidden');
-      if (!res.ok && res.error === 'SESSION_EXPIREE') { App.logout(); throw new Error('Session expirée, reconnectez-vous.'); }
-      if (!res.ok && res.error === 'CHANGER_PIN') { go('changePin', {}, true); throw new Error('Choisissez d\'abord votre code PIN personnel.'); }
+      clearTimeout(minuteur);
+      if (!silent) voileOff();
+      if (depasse || !res) { var d = new Error('Le serveur n\'a pas répondu en ' + Math.round(opts.delai / 1000) + ' s.'); d.reseau = true; d.delai = true; throw d; }
+      // Réponse d'une session déjà terminée ou remplacée : on ne déconnecte pas la session actuelle.
+      var memeSession = (LS.getItem('sacs_token') || '') === jeton;
+      if (!res.ok && res.error === 'SESSION_EXPIREE') { if (memeSession) App.logout(); throw new Error('Session expirée, reconnectez-vous.'); }
+      if (!res.ok && res.error === 'CHANGER_PIN') { if (memeSession) go('changePin', {}, true); throw new Error('Choisissez d\'abord votre code PIN personnel.'); }
       if (!res.ok) { var e = new Error(res.error); e.reseau = res.reseau; throw e; }
-      if (!/^(getDay|getJournal|getMateriel|listUsers|login|getStats|getStock|getRapport|getInventaire|listQr|getYard)$/.test(action) && payload && payload.date)
-        LS.removeItem('sacs_day_' + payload.date);   // une écriture rend la copie locale périmée
+      if (!LECTURES.test(action)) {
+        invaliderLectures();   // un mouvement, un inventaire, un départ… rend les synthèses en mémoire périmées
+        if (payload && payload.date) LS.removeItem('sacs_day_' + payload.date);   // une écriture rend la copie locale périmée
+      }
       return res.data;
     });
   }
+
+  // ------------------------------------------------------------ lectures partagées et synthèses en mémoire
+  // Contexte = serveur (site) + compte + jeton de session. Une réponse obtenue dans un autre contexte est ignorée.
+  function contexteLecture() {
+    var j = LS.getItem('sacs_token') || '';
+    return (demo ? 'demo' : apiUrl) + '|' + (S.user ? S.user.identifiant : '') + '|' + j.length + ':' + j.slice(-16);
+  }
+  var lecturesEnVol = {}, memoireLectures = {}, generationEcriture = 0, numeroLecture = 0;
+  function invaliderLectures() { generationEcriture++; memoireLectures = {}; }
+  // Une seule demande active pour la même lecture dans le même contexte : les appels suivants s'y rattachent.
+  function lireEnCommun(action, payload, delai) {
+    var ctx = contexteLecture(), cle = ctx + '|' + action + '|' + JSON.stringify(payload || {});
+    var enVol = lecturesEnVol[cle];
+    if (enVol) return enVol;
+    var l = { cle: cle, ctx: ctx, numero: ++numeroLecture, generation: generationEcriture, debut: performance.now(), duree: null };
+    l.promesse = api(action, payload, true, { delai: delai }).then(function (data) {
+      l.duree = performance.now() - l.debut;
+      if (lecturesEnVol[cle] === l) delete lecturesEnVol[cle];
+      // Mise en mémoire seulement si rien n'a été écrit pendant la lecture, et si c'est la lecture la plus récente.
+      var m = memoireLectures[cle];
+      if (l.generation === generationEcriture && contexteLecture() === ctx && (!m || m.numero < l.numero))
+        memoireLectures[cle] = { numero: l.numero, t: Date.now(), data: data };
+      return data;
+    }, function (e) {
+      l.duree = performance.now() - l.debut;
+      if (lecturesEnVol[cle] === l) delete lecturesEnVol[cle];
+      throw e;
+    });
+    lecturesEnVol[cle] = l;
+    return l;
+  }
+  function lectureEnMemoire(action, payload) { return memoireLectures[contexteLecture() + '|' + action + '|' + JSON.stringify(payload || {})] || null; }
+  function oublierLectures() { lecturesEnVol = {}; invaliderLectures(); }
 
   // ------------------------------------------------------------ retours visuels
   var flashTimer;
@@ -2614,17 +2669,75 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
 
   var ZONES_COURT = { EN_ROUTE: 'Route', STAGING: 'Staging', DISPONIBLE: 'Dispo', NEUF: 'Neufs', RETIRE: 'Retirés' };
   function moisCourt(m) { return m ? m.slice(5, 7) + '/' + m.slice(0, 4) : ''; }
+  // Écran Stock non bloquant : le titre et Retour sont utilisables tout de suite. La lecture getStock est silencieuse
+  // (pas de voile), partagée avec toute lecture identique déjà en cours, limitée à STOCK_DELAI_MAX, et sa réponse
+  // n'est affichée que si cette vue est toujours celle à l'écran, dans le même contexte (site, compte, session).
+  var STOCK_DELAI_MAX = 15000;   // à recalibrer après mesures sur iPhone et serveur de recette
+  var numeroVueStock = 0, mesuresStock = [];
+  function vueStockActive(vue) { return !!vue && S.vueStock === vue && !!S.current && S.current.screen === 'stock' && vue.ctx === contexteLecture(); }
+  function noterMesureStock(vue, champ, valeur) {
+    vue.mesure[champ] = Math.round(valeur);
+    if (mesuresStock.indexOf(vue.mesure) < 0) { mesuresStock.push(vue.mesure); if (mesuresStock.length > 50) mesuresStock.shift(); }
+  }
+  function heureCourte(t) { return new Date(t).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit', second: '2-digit' }); }
+
   Screens.stock = function () {
     setHeader('Stock de sacs', true);
-    render('<div id="sbody" class="muted">Chargement…</div>');
-    api('getStock', {}).then(function (st) {
+    var vue = S.vueStock = { id: ++numeroVueStock, ctx: contexteLecture(), clic: performance.now(), mesure: { vue: numeroVueStock } };
+    var memo = lectureEnMemoire('getStock', {});
+    render('<div id="stockEtat" class="mt-stock-etat" role="status" aria-live="polite"></div><div id="sbody">' + (memo ? stockContenu(memo.data) : stockSquelette()) + '</div>');
+    vue.affiche = memo ? memo.t : 0;
+    noterMesureStock(vue, 'clicUtilisable', performance.now() - vue.clic);
+    vue.mesure.source = memo ? 'memoire' : 'squelette';
+    chargerStock(vue);
+  };
+
+  function etatStock(vue, html) { if (vueStockActive(vue) && $('stockEtat')) $('stockEtat').innerHTML = html; }
+  function chargerStock(vue) {
+    etatStock(vue, '<p class="muted" style="margin:0 0 8px">' + (vue.affiche ? 'Synthèse de ' + esc(heureCourte(vue.affiche)) + ' · actualisation en cours…' : 'Lecture du stock en cours…') + '</p>');
+    var lecture = lireEnCommun('getStock', {}, STOCK_DELAI_MAX);
+    vue.lecture = lecture;
+    lecture.promesse.then(function (st) {
+      if (!vueStockActive(vue) || vue.lecture !== lecture) return;   // écran quitté, autre contexte ou demande plus ancienne
       S.stock = st;
+      $('sbody').innerHTML = stockContenu(st);
+      vue.affiche = Date.now();
+      etatStock(vue, '<p class="muted" style="margin:0 0 8px">À jour · ' + esc(heureCourte(vue.affiche)) + '</p>');
+      noterMesureStock(vue, 'getStock', lecture.duree);
+      noterMesureStock(vue, 'clicFrais', performance.now() - vue.clic);
+    }, function (e) {
+      if (!vueStockActive(vue) || vue.lecture !== lecture) return;
+      noterMesureStock(vue, 'getStock', lecture.duree);
+      vue.mesure.erreur = e.delai ? 'delai' : e.reseau ? 'reseau' : 'serveur';
+      etatStock(vue, '<div class="card mt-stock-erreur" style="border-left:4px solid var(--bad)"><b>' + (vue.affiche ? 'Stock non actualisé' : 'Stock non chargé') + '</b><br>' +
+        '<span class="muted">' + esc(e.message || String(e)) + (vue.affiche ? ' Chiffres affichés : synthèse de ' + esc(heureCourte(vue.affiche)) + '.' : '') + '</span>' +
+        '<div style="height:8px"></div><button class="btn small" id="stockReessayer" onclick="App.stockReessayer()">Réessayer</button></div>');
+    });
+  }
+  function stockReessayer() {
+    var vue = S.vueStock;
+    if (!vueStockActive(vue)) return;
+    if (vue.lecture && lecturesEnVol[vue.lecture.cle] === vue.lecture) return;   // une demande est déjà en cours
+    vue.clic = performance.now(); vue.mesure = { vue: vue.id, relance: true };
+    chargerStock(vue);
+  }
+
+  function stockSquelette() {
+    var zones = Object.keys(ZONES_LIB);
+    return '<div class="grid2" style="margin-bottom:12px">' + kpi('–', 'sacs avec QR connus') + kpi('–', 'QR à remplacer') + '</div>' + stockBoutons('…') +
+      '<div class="card"><table><tr><th>Zone</th><th class="num">Scannés (QR)</th></tr>' +
+      zones.map(function (z) { return '<tr><td>' + ZONES_LIB[z] + '</td><td class="num muted">…</td></tr>'; }).join('') + '</table></div>';
+  }
+  function stockBoutons(nbQr) {
+    return role('manager') ? '<div class="grid2" style="margin-bottom:12px"><button class="btn" onclick="App.go(\'stockScan\',{kind:\'mouvement\'})">Mouvement de stock</button>' +
+      '<button class="btn accent" onclick="App.go(\'stockScan\',{kind:\'inventaire\'})">Inventaire par scan</button></div>' +
+      '<div class="grid2" style="margin-bottom:12px"><button class="btn ghost" onclick="App.go(\'qrRemplacer\')">QR à remplacer (' + nbQr + ')</button>' +
+      '<button class="btn ghost" onclick="App.go(\'importSacs\')">Importer la liste des sacs</button></div>' : '';
+  }
+  function stockContenu(st) {
       var zones = Object.keys(ZONES_LIB);
-      var html = '<div class="grid2" style="margin-bottom:12px">' + kpi(st.total, 'sacs avec QR connus') + kpi(st.qrARemplacer, 'QR à remplacer', st.qrARemplacer > 0) + '</div>' +
-        (role('manager') ? '<div class="grid2" style="margin-bottom:12px"><button class="btn" onclick="App.go(\'stockScan\',{kind:\'mouvement\'})">Mouvement de stock</button>' +
-          '<button class="btn accent" onclick="App.go(\'stockScan\',{kind:\'inventaire\'})">Inventaire par scan</button></div>' +
-          '<div class="grid2" style="margin-bottom:12px"><button class="btn ghost" onclick="App.go(\'qrRemplacer\')">QR à remplacer (' + st.qrARemplacer + ')</button>' +
-          '<button class="btn ghost" onclick="App.go(\'importSacs\')">Importer la liste des sacs</button></div>' : '') +
+      return '<div class="grid2" style="margin-bottom:12px">' + kpi(st.total, 'sacs avec QR connus') + kpi(st.qrARemplacer, 'QR à remplacer', st.qrARemplacer > 0) + '</div>' +
+        stockBoutons(st.qrARemplacer) +
         (function () {
           var cm = st.comptageMensuel || { mois: '', zones: {} }, avecCm = !!cm.mois;
           return '<div class="card"><table><tr><th>Zone</th><th class="num">Scannés (QR)</th>' + (avecCm ? '<th class="num">Comptés ' + esc(moisCourt(cm.mois)) + '</th><th class="num">Sans QR / non scannés</th>' : '') + '</tr>' +
@@ -2649,9 +2762,7 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
             esc(ZONES_LIB[m.de_zone] || m.de_zone || 'nouveau') + ' → ' + esc(ZONES_LIB[m.vers_zone] || m.vers_zone) + (m.motif ? ' · ' + esc(m.motif) : '') + ' · ' + esc(m.par) + '</span></span></div>';
         }).join('') + '</div>' : '') +
         '';
-      $('sbody').outerHTML = html;
-    }).catch(showError);
-  };
+  }
 
   var TYPES_MVT = { RETIRER: 'Retirer (abîmé)', REPARE: 'Réparé → à disposition', ACHAT: 'Achat → neufs emballés', MISE_EN_SERVICE: 'Neufs → à disposition',
     STAGING: 'Mettre en staging (rolls)', TRANSFERT: 'Transfert vers une zone…' };
@@ -3405,6 +3516,8 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
   }
   // ------------------------------------------------------------ actions
   var App = window.App = {
+    stockReessayer: function () { stockReessayer(); },
+    mesuresStock: function () { return mesuresStock.slice(); },
     go: function (s, p, replace) { if (replace) { S.current = null; } go(s, p); },
     back: function () { var prev = S.stack.pop(); if (prev) go(prev.screen, prev.params, true); else go('home', {}, true); },
     refresh: function () { synchroniser(); LS.removeItem(dayKey(S.date)); if (S.current) go(S.current.screen, S.current.params, true); },
@@ -3425,7 +3538,7 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
       var appareil = LS.getItem('sacs_appareil') || nouvelEnvoi(); LS.setItem('sacs_appareil', appareil);
       api('login', { identifiant: id, pin: pin, appareil: appareil }).then(function (r) {
         LS.setItem('sacs_token', r.token); LS.setItem('sacs_user', JSON.stringify(r.user)); LS.setItem('sacs_last_id', id);
-        S.user = r.user; S.stack = [];
+        oublierLectures(); S.user = r.user; S.stack = [];
         go(r.changerPin ? 'changePin' : 'home', {}, true);
       }).catch(showError);
     },
@@ -3434,7 +3547,7 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
       if (a !== b) return flash('Les deux codes sont différents', 'bad');
       api('changePin', { nouveauPin: a }).then(function (r) { if (r && r.token) LS.setItem('sacs_token', r.token); flash('Code enregistré'); go('home', {}, true); synchroniser(); }).catch(showError);
     },
-    logout: function () { S.dernierAccuse = null; LS.removeItem('sacs_token'); LS.removeItem('sacs_user'); S.user = null; S.stack = []; S.current = null; go(apiUrl || demo ? 'login' : 'config', {}, true); },
+    logout: function () { oublierLectures(); S.vueStock = null; S.dernierAccuse = null; LS.removeItem('sacs_token'); LS.removeItem('sacs_user'); S.user = null; S.stack = []; S.current = null; go(apiUrl || demo ? 'login' : 'config', {}, true); },
     changerStation: function (sel) {
       // Aucune donnée n'est lue ni modifiée : on revient sur la station configurée.
       if (sel.value === SITE) return;
