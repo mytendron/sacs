@@ -193,6 +193,26 @@ var THEME = {
   .flash.alerte { background:#7a1fa2; font-size:22px; padding:28px 14px; top:30%; }
 
 .bandeau-maj{position:fixed;left:0;right:0;bottom:0;z-index:60;background:var(--accent);color:#fff;font-weight:700;text-align:center;padding:14px 12px calc(14px + env(safe-area-inset-bottom));cursor:pointer}
+  /* Bags supp : relevé du matin (v2.7.0) */
+  .bs-resume { margin-bottom:12px; }
+  .bs-outils input[type=search] { width:100%; }
+  .bs-tri { margin:8px 0; }
+  .bs-filtres { margin:0; flex-wrap:wrap; }
+  .bs-filtres button { flex:1 1 40%; }
+  .bs-liste .bs-item { width:100%; text-align:left; font:inherit; color:inherit; border-left:0; border-right:0; border-top:0; cursor:pointer; min-height:56px; }
+  .bs-nb { display:flex; align-items:center; gap:6px; white-space:nowrap; }
+  .bs-nb b { font-size:20px; font-variant-numeric:tabular-nums; }
+  .bs-coul { display:inline-flex; align-items:center; gap:2px; font-size:13px; margin-right:4px; }
+  .bs-coul .dot { width:12px; height:12px; }
+  .pill.bs-arelever { background:#fdebd9; color:var(--warn); }
+  .pill.bs-zero { background:#dcf1e4; color:var(--ok); }
+  .bs-titre { font-size:22px; }
+  .bs-total output { font-size:24px; }
+  .bs-apercu { display:block; max-width:100%; max-height:260px; margin-top:8px; border-radius:10px; }
+  .bs-photo-btn { display:block; text-align:center; cursor:pointer; margin-top:10px; }
+  .bs-visionneuse { position:fixed; inset:0; z-index:1000; background:rgba(0,0,0,.92); display:flex; flex-direction:column; align-items:center; justify-content:center; gap:10px; padding:16px; }
+  .bs-visionneuse img { max-width:100%; max-height:80vh; border-radius:8px; }
+  .bs-visionneuse .bs-legende { color:#fff; font-size:14px; text-align:center; }
 </style>
 <link rel="stylesheet" href="theme-mytendron.css">
 </head>
@@ -232,8 +252,12 @@ var TABLES = {
   Inventaires: ['horodatage', 'zone', 'attendus', 'trouves', 'manquants', 'en_trop', 'manquants_liste', 'en_trop_liste', 'corrige', 'par'],
   // Yard : journal d'événements (arrivée en Waiting, route absente, vague complète, GO Loading, signalement). Jamais réécrit.
   Yard: ['id', 'horodatage', 'date', 'vague', 'route', 'type', 'valeur', 'commentaire', 'par', 'annule'],
-  Parametres: ['cle', 'valeur', 'maj_le', 'maj_par']
+  Parametres: ['cle', 'valeur', 'maj_le', 'maj_par'],
+  // Relevé des bags supp du matin (v2.7.0) : une ligne par route et par jour. couleurs = JSON {"bleu":2}.
+  // Photo preuve dans Drive, effacée après 7 jours ; la ligne est effacée après 14 jours (le nombre reste dans Routes).
+  BagsSupp: ['date', 'route', 'total', 'couleurs', 'photo_id', 'photo_le', 'photo_efface', 'par', 'par_nom', 'saisi_le', 'envoi']
 };
+var BAGS_SUPP_PHOTO_JOURS = 7, BAGS_SUPP_RELEVE_JOURS = 14, BAGS_SUPP_MAX = 30;
 // Signalements proposés au Yard (liste modifiable par un responsable).
 var YARD_CATEGORIES = ['EPI : gilet', 'EPI : chaussures de sécurité', 'Retard', 'Véhicule', 'Autre'];
 
@@ -580,6 +604,7 @@ function createCore(store, opts) {
     day.enRoute = {};
     store.read('Sacs').forEach(function (b) { if (s(b.zone) === 'EN_ROUTE') day.enRoute[s(b.qr)] = [s(b.route), s(b.date_mvt)]; });
     try { day.alertes = alertesConsommables(); } catch (e) { day.alertes = []; } // onglets matériels absents : relancer installer
+    try { var rel = relevesBagsSupp(date); day.routes.forEach(function (r) { if (rel[r.route]) r.releve = rel[r.route]; }); } catch (e) { } // onglet BagsSupp absent
     try { var ey = etatRoutesYard(date); day.routes.forEach(function (r) { if (ey[r.route]) r.yard = ey[r.route]; }); } catch (e) { } // onglet Yard absent : relancer installer
     day.me = me;
     day.date = date;
@@ -701,6 +726,93 @@ function createCore(store, opts) {
     if (!nb) throw err('Route inconnue pour cette date.');
     if (avant !== val) trace(me, 'Bags supp', date, route, { avant: avant, apres: val });
     return { ok: true, valeur: val };
+  }
+
+  // ------------------------------------------------------- relevé des bags supp (v2.7.0)
+  // Le matin, chaque route est vérifiée : nombre de bags supp par couleur, photo preuve obligatoire dès 1 bag supp.
+  // Le total est aussi écrit dans Routes.bags_supp (même chiffre que l'écran Départ et le calcul des manquants).
+  function lireCouleursBs(txt) {
+    var o = {}; try { o = JSON.parse(s(txt) || '{}') || {}; } catch (e) { o = {}; }
+    var r = {}; Object.keys(o).forEach(function (c) { var k = normCouleur(c), q = Math.round(n(o[c])); if (k && q > 0) r[k] = q; });
+    return r;
+  }
+  function releveVue(x) {
+    return { total: n(x.total), couleurs: lireCouleursBs(x.couleurs), photo: !!s(x.photo_id) && !isTrue(x.photo_efface),
+      photoEffacee: isTrue(x.photo_efface), photoLe: s(x.photo_le), par: s(x.par_nom) || s(x.par), le: s(x.saisi_le) };
+  }
+  function relevesBagsSupp(date) {
+    var o = {};
+    store.read('BagsSupp').forEach(function (x) { if (s(x.date) === date) o[s(x.route)] = releveVue(x); });
+    return o;
+  }
+  function saveBagsSupp(req) {
+    var me = auth(req);
+    var date = checkDate(req.date), route = normRoute(req.route);
+    var r = store.read('Routes').filter(function (x) { return s(x.date) === date && s(x.route) === route; })[0];
+    if (!r) throw err('Route ' + route + ' absente du plan du ' + date + '.');
+    var envoi = s(req.envoi).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 40);
+    var existant = store.read('BagsSupp').filter(function (x) { return s(x.date) === date && s(x.route) === route; })[0];
+    // Même envoi reçu deux fois (réseau coupé puis renvoi) : rien n'est refait, pas de 2e photo dans Drive.
+    if (envoi && existant && s(existant.envoi) === envoi) return { ok: true, dejaRecu: true, releve: releveVue(existant) };
+    // Départ validé depuis plus de 15 min : seul un manager peut encore modifier les bags supp.
+    if (!estManager(me)) { var p = premierDepart(date, route); if (p && tropVieux(p)) throw err('Départ déjà validé : seul un manager peut modifier les bags supp.'); }
+    var couleurs = {}, total = 0;
+    Object.keys(req.couleurs || {}).forEach(function (c) {
+      var k = normCouleur(c);
+      if (!k) throw err('Couleur inconnue : ' + c);
+      var q = Math.max(0, Math.round(n(req.couleurs[c])));
+      if (q) { couleurs[k] = (couleurs[k] || 0) + q; total += q; }
+    });
+    if (total > BAGS_SUPP_MAX) throw err(BAGS_SUPP_MAX + ' bags supp au maximum par route.');
+    var photo = s(req.photo).replace(/^data:image\/[a-z]+;base64,/, '');
+    if (photo && (!/^[A-Za-z0-9+/=]+$/.test(photo) || photo.length > 4000000)) throw err('Photo illisible ou trop lourde : reprenez-la.');
+    var photoId = existant && !isTrue(existant.photo_efface) ? s(existant.photo_id) : '', photoLe = photoId ? s(existant.photo_le) : '';
+    if (total > 0 && !photo && !photoId) throw err('Photo obligatoire dès 1 bag supp.');
+    if (photo) {
+      if (!opts.photos) throw err('Photos non disponibles sur ce serveur.');
+      var nom = date + ' ' + route + ' ' + opts.now().toISOString().slice(11, 16).replace(':', 'h') + '.jpg';
+      var nouvelle = opts.photos.enregistrer(nom, photo);
+      if (photoId) { try { opts.photos.supprimer(photoId); } catch (e) { /* déjà supprimée */ } }
+      photoId = nouvelle; photoLe = nowIso();
+    }
+    var ligne = { date: date, route: route, total: total, couleurs: JSON.stringify(couleurs), photo_id: photoId, photo_le: photoLe,
+      photo_efface: photoId ? '' : (existant ? s(existant.photo_efface) : ''), par: me.identifiant, par_nom: me.nom || me.identifiant, saisi_le: nowIso(), envoi: envoi };
+    if (existant) store.update('BagsSupp', function (x) { return s(x.date) === date && s(x.route) === route; }, function () { return ligne; });
+    else store.append('BagsSupp', [ligne]);
+    var avant = n(r.bags_supp);
+    store.update('Routes', function (x) { return s(x.date) === date && s(x.route) === route; }, function (x) {
+      x.bags_supp = total; x.maj_le = nowIso(); x.maj_par = me.identifiant; return x;
+    });
+    trace(me, 'Relevé bags supp', date, route, { avant: avant, apres: total, couleurs: couleurs, photo: photo ? 'nouvelle' : (photoId ? 'gardée' : 'aucune') });
+    return { ok: true, releve: releveVue(ligne) };
+  }
+  // Photo preuve d'une route (tout compte connecté). Effacée après BAGS_SUPP_PHOTO_JOURS jours.
+  function getBagsSuppPhoto(req) {
+    auth(req);
+    var date = checkDate(req.date), route = normRoute(req.route);
+    var x = store.read('BagsSupp').filter(function (l) { return s(l.date) === date && s(l.route) === route; })[0];
+    if (!x || !s(x.photo_id) || isTrue(x.photo_efface)) throw err(x && isTrue(x.photo_efface) ? 'Photo effacée (gardée ' + BAGS_SUPP_PHOTO_JOURS + ' jours).' : 'Pas de photo pour cette route.');
+    if (!opts.photos) throw err('Photos non disponibles sur ce serveur.');
+    var data;
+    try { data = opts.photos.lire(s(x.photo_id)); } catch (e) { throw err('Photo introuvable dans Drive.'); }
+    return { route: route, date: date, mime: 'image/jpeg', data: data, le: s(x.photo_le), par: s(x.par_nom) || s(x.par) };
+  }
+  // Tâche de nuit : photos de plus de 7 jours à la corbeille, relevés de plus de 14 jours effacés.
+  function nettoyerBagsSupp() {
+    var maintenant = opts.now().getTime();
+    var limitePhoto = new Date(maintenant - BAGS_SUPP_PHOTO_JOURS * 86400000).toISOString();
+    var limiteReleve = new Date(maintenant - BAGS_SUPP_RELEVE_JOURS * 86400000).toISOString().slice(0, 10);
+    var aEffacer = store.read('BagsSupp').filter(function (x) { return s(x.photo_id) && !isTrue(x.photo_efface) && s(x.photo_le) < limitePhoto; });
+    var photos = 0;
+    aEffacer.forEach(function (x) { try { opts.photos.supprimer(s(x.photo_id)); } catch (e) { /* déjà supprimée */ } photos++; });
+    if (aEffacer.length) {
+      var ids = {}; aEffacer.forEach(function (x) { ids[s(x.photo_id)] = 1; });
+      store.update('BagsSupp', function (x) { return !!ids[s(x.photo_id)]; }, function (x) { x.photo_id = ''; x.photo_efface = 'TRUE'; return x; });
+    }
+    var vieux = store.read('BagsSupp').filter(function (x) { return s(x.date) < limiteReleve; });
+    vieux.forEach(function (x) { if (s(x.photo_id) && !isTrue(x.photo_efface)) { try { opts.photos.supprimer(s(x.photo_id)); } catch (e) { } photos++; } });
+    var releves = vieux.length ? store.remove('BagsSupp', function (x) { return s(x.date) < limiteReleve; }) : 0;
+    return { photos: photos, releves: releves };
   }
 
   // ------------------------------------------------------- départs / retours
@@ -1261,12 +1373,16 @@ function createCore(store, opts) {
   function resumeJour(date) {
     var day = computeDay(date), ec = ecartsDe(day.routes), t = day.totaux;
     var ecart = day.routes.filter(function (r) { return r.statut === 'ECART'; });
+    var rel = {}; try { rel = relevesBagsSupp(date); } catch (e) { rel = {}; }   // onglet BagsSupp absent
     return {
       date: date, routes: t.routes, parties: t.parties, terminees: t.rentrees, sacsPartis: t.sacsPartis, sacsRentres: t.sacsRentres,
       manquants: t.manquants, bagsSupp: t.bagsSupp, routesEcart: ecart.length,
       nonTerminees: day.routes.filter(function (r) { return r.nbDepart > 0 && !r.retourFini; }).map(function (r) { return r.route; }),
       parDsp: ec.parDsp, parChauffeur: ec.parChauffeur.slice(0, 30),
-      bagsSuppParRoute: day.routes.filter(function (r) { return r.bags_supp > 0; }).map(function (r) { return { route: r.route, n: r.bags_supp, dsp: r.dsp }; }),
+      bagsSuppParRoute: day.routes.filter(function (r) { return r.bags_supp > 0; }).map(function (r) {
+        var x = rel[r.route];
+        return { route: r.route, n: r.bags_supp, dsp: r.dsp, couleurs: x ? x.couleurs : {}, photo: !!(x && x.photo) };
+      }),
       ecarts: ecart.map(function (r) { return { route: r.route, dsp: r.dsp, chauffeur: r.chauffeur, n: r.nbManquants,
         qrs: r.manquantsQr.map(function (m) { return m.qr; }), sansQr: r.manquantsCompte, bagsSupp: r.manquantsBagsSupp || 0 }; })
     };
@@ -1771,7 +1887,7 @@ function createCore(store, opts) {
 
   var handlers = {
     login: login, changePin: changePin, getDay: getDay, importPlan: importPlan, saveRoute: saveRoute,
-    deleteRoute: deleteRoute, setBagsSupp: setBagsSupp, saveMouvements: saveMouvements,
+    deleteRoute: deleteRoute, setBagsSupp: setBagsSupp, saveBagsSupp: saveBagsSupp, getBagsSuppPhoto: getBagsSuppPhoto, saveMouvements: saveMouvements,
     annulerMouvement: annulerMouvement, corrigerComptage: corrigerComptage, setRetourFini: setRetourFini, deconnecterPartout: deconnecterPartout, debloquer: debloquer, listUsers: listUsers, saveUser: saveUser,
     getJournal: getJournal, getSlack: getSlack, setSlack: setSlack, testSlack: testSlack, cloturer: cloturer, getRapport: getRapport, getStats: getStats, getRefacturation: getRefacturation,
     validerFacturation: validerFacturation, mouvementStock: mouvementStock, importerSacs: importerSacs, getStock: getStock, listQr: listQr,
@@ -1779,7 +1895,7 @@ function createCore(store, opts) {
     getYard: getYard, yardPointer: yardPointer, yardSignaler: yardSignaler, yardVague: yardVague, yardRoute: yardRoute, yardRecapSlack: yardRecapSlack, annulerYard: annulerYard, setYardCategories: setYardCategories,
     yardDepart: yardDepart, yardMidday: yardMidday, getMidday: getMidday, yardMiddaySlack: yardMiddaySlack
   };
-  var ecritures = { changePin: 1, importPlan: 1, saveRoute: 1, deleteRoute: 1, setBagsSupp: 1,
+  var ecritures = { changePin: 1, importPlan: 1, saveRoute: 1, deleteRoute: 1, setBagsSupp: 1, saveBagsSupp: 1,
     saveMouvements: 1, annulerMouvement: 1, corrigerComptage: 1, setRetourFini: 1, deconnecterPartout: 1, mouvementStock: 1, importerSacs: 1,
     marquerQrRemplace: 1, saveInventaire: 1, setSlack: 1, cloturer: 1, validerFacturation: 1, saveUser: 1, saveInventaireMateriel: 1, saveEquipement: 1, cloturerInventaireMateriel: 1,
     yardPointer: 1, yardSignaler: 1, yardVague: 1, yardRoute: 1, yardRecapSlack: 1, annulerYard: 1, setYardCategories: 1, yardDepart: 1, yardMidday: 1, yardMiddaySlack: 1 };
@@ -1806,11 +1922,12 @@ function createCore(store, opts) {
     computeDay: computeDay,
     // Pour les tâches automatiques (déclencheurs), sans connexion utilisateur.
     cloturerInterne: function (date) { return cloturerInterne(date); },
-    rappelInventaire: function (date) { return rappelInventaire(date); }
+    rappelInventaire: function (date) { return rappelInventaire(date); },
+    nettoyerBagsSupp: function () { return nettoyerBagsSupp(); }
   };
 }
 
-if (typeof module !== 'undefined') module.exports = { createCore: createCore, calculerMidday: calculerMidday, yardRetardsLoading: yardRetardsLoading, TABLES: TABLES, YARD_CATEGORIES: YARD_CATEGORIES, COULEURS: COULEURS, couleurDuQr: couleurDuQr, EQUIPEMENTS_INITIAUX: EQUIPEMENTS_INITIAUX,
+if (typeof module !== 'undefined') module.exports = { createCore: createCore, calculerMidday: calculerMidday, yardRetardsLoading: yardRetardsLoading, TABLES: TABLES, BAGS_SUPP_PHOTO_JOURS: BAGS_SUPP_PHOTO_JOURS, BAGS_SUPP_RELEVE_JOURS: BAGS_SUPP_RELEVE_JOURS, YARD_CATEGORIES: YARD_CATEGORIES, COULEURS: COULEURS, couleurDuQr: couleurDuQr, EQUIPEMENTS_INITIAUX: EQUIPEMENTS_INITIAUX,
   equipementInitial: equipementInitial, migrerEquipements: migrerEquipements };
 </script>
 <script>/* Lecture du plan de vagues (Excel/CSV) déjà converti en tableau de lignes (SheetJS sheet_to_json header:1). */
@@ -1881,7 +1998,7 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
 <script>
 (function () {
   'use strict';
-  var VERSION = '2.6.3';
+  var VERSION = '2.7.0';
   var SITE = THEME.site;
   // Stations proposées. Seule la station configurée (SITE) a ses données ; les autres affichent un message d'attente.
   var STATIONS = [SITE, 'DWV7 · Bourges'];
@@ -2013,7 +2130,16 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
       hash: h, now: function () { return new Date(); }, uid: function () { return Math.random().toString(36).slice(2, 12); },
       makeToken: function (i, r, v) { return btoa(JSON.stringify({ i: i, r: r, v: v || '' })); },
       readToken: function (t) { try { var o = JSON.parse(atob(t)); return { identifiant: o.i, role: o.r, v: o.v || '' }; } catch (e) { return null; } },
-      failures: { get: function (k) { return fails[k] || 0; }, inc: function (k) { fails[k] = (fails[k] || 0) + 1; }, reset: function (k) { fails[k] = 0; } }
+      failures: { get: function (k) { return fails[k] || 0; }, inc: function (k) { fails[k] = (fails[k] || 0) + 1; }, reset: function (k) { fails[k] = 0; } },
+      // Démo : photos des bags supp gardées sur cet appareil (à part, pour ne pas alourdir la base de démo).
+      photos: {
+        enregistrer: function (nom, b64) {
+          var id = 'P' + Math.random().toString(36).slice(2, 10), ph = JSON.parse(LS.getItem('sacs_demo_photos') || '{}');
+          ph[id] = b64; LS.setItem('sacs_demo_photos', JSON.stringify(ph)); return id;
+        },
+        lire: function (id) { var b = JSON.parse(LS.getItem('sacs_demo_photos') || '{}')[id]; if (!b) throw new Error('absente'); return b; },
+        supprimer: function (id) { var ph = JSON.parse(LS.getItem('sacs_demo_photos') || '{}'); delete ph[id]; LS.setItem('sacs_demo_photos', JSON.stringify(ph)); }
+      }
     });
     return demoCore;
   }
@@ -2023,7 +2149,7 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
   var voileActif = 0;
   function voileOn() { voileActif++; $('spinner').classList.remove('hidden'); }
   function voileOff() { voileActif = Math.max(0, voileActif - 1); if (!voileActif) $('spinner').classList.add('hidden'); }
-  var LECTURES = /^(getDay|getJournal|getMateriel|listUsers|login|getStats|getStock|getRapport|getInventaire|listQr|getYard)$/;
+  var LECTURES = /^(getDay|getJournal|getMateriel|listUsers|login|getStats|getStock|getRapport|getInventaire|listQr|getYard|getBagsSuppPhoto)$/;
 
   // opts (facultatif) : { delai: ms } -> au-delà, la demande est abandonnée et l'erreur porte delai: true.
   function api(action, payload, silent, opts) {
@@ -2236,6 +2362,11 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
     if (action === 'setBagsSupp') q = q.filter(function (o) {   // seule la dernière valeur compte
       return !(o.action === 'setBagsSupp' && o.etat !== 'envoi' && o.payload.date === payload.date && o.payload.route === payload.route);
     });
+    if (action === 'saveBagsSupp') q = q.filter(function (o) {   // relevé refait avant l'envoi : seul le dernier part, en gardant la photo
+      var meme = o.action === 'saveBagsSupp' && o.etat !== 'envoi' && o.payload.date === payload.date && o.payload.route === payload.route;
+      if (meme && o.payload.photo && !payload.photo) payload = Object.assign({}, payload, { photo: o.payload.photo });
+      return !meme;
+    });
     var op = { id: payload.envoi || nouvelEnvoi(), action: action, libelle: libelle, cree: Date.now(), essais: 0, etat: 'attente', erreur: '' };
     op.payload = Object.assign({}, payload, { envoi: op.id });
     q.push(op); ecrireFile(q);
@@ -2334,6 +2465,13 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
     if (!r) return;
     d.enRoute = d.enRoute || {};
     if (op.action === 'setBagsSupp') r.bags_supp = p.valeur;
+    if (op.action === 'saveBagsSupp') {
+      var av = r.releve || {}, cs = p.couleurs || {};
+      r.bags_supp = Object.keys(cs).reduce(function (a, k) { return a + cs[k]; }, 0);
+      r.releve = { total: r.bags_supp, couleurs: cs, photo: !!p.photo || !!av.photo, photoLocale: p.photo ? 'data:image/jpeg;base64,' + p.photo : av.photoLocale,
+        par: S.user ? S.user.nom : '', le: new Date(op.cree).toISOString(), enAttente: true };
+      r.enAttente = true;
+    }
     if (op.action === 'setRetourFini') r.retourFini = p.valeur !== false;
     if (op.action === 'yardPointer') r.yard = p.etat === 'ATTENDUE' ? null : { etat: p.etat };
     if (op.action === 'yardRoute' && p.op === 'PLACER') r.vague = p.vague;
@@ -2499,8 +2637,8 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
       '<div class="card"><b>Sacs sans QR code : comptage par couleur</b>' + COUL.map(function (c) {
         return '<div class="counter"><span><span class="dot c-' + c + '"></span> ' + c + '</span><span class="row"><button onclick="App.count(\'' + c + '\',-1)">−</button><output id="cnt-' + c + '">0</output><button onclick="App.count(\'' + c + '\',1)">+</button></span></div>';
       }).join('') + '</div>' +
-      (dep ? (bagsSuppVerrou(r) ? '<div class="card"><div class="counter"><span><b>Bags supp</b><br><span class="muted">Départ validé : modification par un manager</span></span><output id="bsupp">' + r.bags_supp + '</output></div></div>'
-        : '<div class="card"><div class="counter"><span><b>Bags supp</b><br><span class="muted">sacs ajoutés quand tout est plein</span></span><span class="row"><button onclick="App.bagSupp(-1)">−</button><output id="bsupp">' + r.bags_supp + '</output><button onclick="App.bagSupp(1)">+</button></span></div></div>') : '') +
+      (dep ? '<div class="card"><div class="counter"><span><b>Bags supp</b><br><span class="muted">' + (r.releve ? 'relevé du matin' + (r.releve.couleurs ? ' ' + Object.keys(r.releve.couleurs).map(function (c) { return r.releve.couleurs[c] + ' ' + c; }).join(', ') : '') : 'pas encore relevé') + '</span></span>' +
+        '<span class="row"><output id="bsupp">' + (r.bags_supp || 0) + '</output><button class="btn small ghost" onclick="App.go(\'bagsuppRoute\',{route:\'' + jsq(r.route) + '\',retour:1})">' + (bagsSuppVerrou(r) ? 'Voir' : 'Modifier') + '</button></span></div></div>' : '') +
       '<h2>À envoyer (<span id="nPend">0</span>)</h2><div id="pending" class="list"></div>' +
       (dep ? '' : '<h2>Sacs encore attendus</h2><div id="attendus"></div>') +
       '<div id="dejaBloc">' + htmlDeja(deja) + '</div>'
@@ -2686,16 +2824,6 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
         : '<tr><td colspan="' + head.length + '" class="muted">Aucune donnée.</td></tr>') + '</table></div>';
   }
 
-  Screens.bagsupp = function () {
-    setHeader('Bags supp · ' + frDate(S.date), true);
-    render('<div id="bbody" class="muted">Chargement…</div>');
-    loadDay().then(function (d) {
-      var avec = d.routes.filter(function (r) { return r.bags_supp > 0; });
-      $('bbody').outerHTML = '<div class="grid2" style="margin-bottom:12px">' + kpi(d.totaux.bagsSupp, 'bags supp au total') + kpi(avec.length, 'routes concernées') + '</div>' +
-        '<p class="muted">Se saisit sur l\'écran Départ de chaque route (compteur « Bags supp »).</p>' +
-        table(['Route', 'Chauffeur', 'Bags supp'], avec.sort(function (a, b) { return b.bags_supp - a.bags_supp; }).map(function (r) { return [r.route, r.chauffeur, r.bags_supp]; }));
-    }).catch(showError);
-  };
 
   var ZONES_COURT = { EN_ROUTE: 'Route', STAGING: 'Staging', DISPONIBLE: 'Dispo', NEUF: 'Neufs', RETIRE: 'Retirés' };
   function moisCourt(m) { return m ? m.slice(5, 7) + '/' + m.slice(0, 4) : ''; }
@@ -2902,7 +3030,10 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
         (r.nonTerminees.length ? '<div class="card" style="border:2px solid var(--warn)"><b>Retours non terminés (' + r.nonTerminees.length + ')</b><br><span class="muted">' + r.nonTerminees.map(esc).join(', ') + '</span></div>' : '') +
         '<h2>Manquants par DSP</h2><div class="card">' + (r.parDsp.length ? barres(r.parDsp, function (x) { return x.dsp; }, function (x) { return x.manquants; }) : '<span class="muted">Aucun</span>') + '</div>' +
         '<h2>Routes en écart</h2>' + listeEcarts(r) +
-        (r.bagsSuppParRoute.length ? '<h2>Bags supp par route</h2><div class="card">' + barres(r.bagsSuppParRoute.slice().sort(function (a, b) { return b.n - a.n; }), function (x) { return x.route; }, function (x) { return x.n; }) + '</div>' : '') +
+        (r.bagsSuppParRoute.length ? '<h2>Bags supp par route</h2><div class="list">' + bsTriees(r.bagsSuppParRoute, false).map(function (x) {
+          return '<div class="item"><span class="route-code">' + esc(x.route) + '</span><span class="grow">' + esc(x.dsp) + ' ' + bsPastilles(x.couleurs) + '</span><b>' + x.n + '</b>' +
+            (x.photo ? '<button class="btn small ghost" aria-label="Photo ' + esc(x.route) + '" onclick="App.bsVoirPhoto(\'' + jsq(x.route) + '\',\'' + jsq(r.date) + '\')">📷</button>' : '') + '</div>';
+        }).join('') + '</div>' : '') +
         '<button class="btn" onclick="App.cloturer()">Clôturer la journée (PDF dans Drive)</button>' +
         '<p class="muted">La clôture se fait aussi automatiquement chaque soir vers 23 h. La relancer met le rapport à jour.</p>' + boutonRapportHaut();
     }).catch(showError);
@@ -3549,6 +3680,173 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
     setTimeout(function () { URL.revokeObjectURL(a.href); }, 30000);
     return m;
   }
+  // ------------------------------------------------------------ Bags supp : relevé du matin (v2.7.0)
+  // Chaque matin, l'équipe vérifie toutes les routes du plan, dans l'ordre (CA_A1, CA_A2… CA_A10) :
+  // nombre de bags supp par couleur, et photo preuve obligatoire dès 1 bag supp (gardée 7 jours).
+  // Le total est le même chiffre que celui de l'écran Départ et du calcul des manquants au retour.
+  var BS_FILTRES = { tout: 'Toutes', arelever: 'À relever', relevees: 'Relevées', avec: 'Avec bags supp' };
+  function bsEtat() { return S.bs || (S.bs = { q: '', filtre: 'tout', desc: false, y: 0 }); }
+  function bsTriees(routes, desc) {
+    var l = routes.slice().sort(function (a, b) { return a.route.localeCompare(b.route, 'fr', { numeric: true, sensitivity: 'base' }); });
+    return desc ? l.reverse() : l;
+  }
+  function bsListe() {
+    var e = bsEtat(), q = e.q.trim().toLowerCase(), num = q.replace(/\D/g, '');
+    return bsTriees(S.day.routes, e.desc).filter(function (r) {
+      if (e.filtre === 'arelever' && r.releve) return false;
+      if (e.filtre === 'relevees' && !r.releve) return false;
+      if (e.filtre === 'avec' && !(r.bags_supp > 0)) return false;
+      if (!q) return true;
+      // « 12 » ou « a12 » trouve CA_A12 (et CA_A120…) ; le texte cherche aussi le chauffeur et le DSP.
+      if (/^[a-z]?\d+$/.test(q)) return new RegExp('_' + (q.replace(/\d/g, '') || '[A-Z]*') + num, 'i').test(r.route);
+      return (r.route + ' ' + r.chauffeur + ' ' + r.dsp).toLowerCase().indexOf(q) >= 0;
+    });
+  }
+  function bsPastilles(couleurs) {
+    return COUL.filter(function (c) { return couleurs && couleurs[c]; }).map(function (c) {
+      return '<span class="bs-coul"><span class="dot c-' + c + '"></span>' + couleurs[c] + '</span>';
+    }).join('');
+  }
+  function bsDroitModif(r) {
+    return role('manager') || !r.departDebut || Date.now() - Date.parse(r.departDebut) <= 15 * 60 * 1000;
+  }
+
+  Screens.bagsupp = function () {
+    setHeader('Bags supp · ' + frDate(S.date), true);
+    var e = bsEtat();
+    render('<div id="bsResume" class="grid3 bs-resume"></div>' +
+      '<div class="card bs-outils"><input id="bsQ" type="search" aria-label="Chercher une route" placeholder="Chercher une route (ex. A12), un chauffeur…" autocomplete="off" value="' + esc(e.q) + '" oninput="App.bsChercher(this.value)">' +
+      '<div class="row bs-tri"><button class="btn small ghost" id="bsTri" onclick="App.bsTri()"></button></div>' +
+      '<div class="tabs bs-filtres" role="tablist">' + Object.keys(BS_FILTRES).map(function (f) {
+        return '<button role="tab" data-f="' + f + '" onclick="App.bsFiltre(\'' + f + '\')">' + BS_FILTRES[f] + '</button>';
+      }).join('') + '</div></div>' +
+      '<div id="bsListe" class="muted" aria-busy="true">Chargement…</div>');
+    var contexte = S.current;
+    loadDay().then(function () {
+      if (S.current !== contexte) return;
+      $('bsListe').setAttribute('aria-busy', 'false');
+      dessinerBagsSupp();
+      if (e.y) window.scrollTo(0, e.y);
+    }).catch(function (x) { if (S.current === contexte) { $('bsListe').textContent = x.message; showError(x); } });
+  };
+  function dessinerBagsSupp() {
+    var e = bsEtat(), el = $('bsListe'); if (!el || !S.day) return;
+    var routes = S.day.routes, faites = routes.filter(function (r) { return r.releve; }).length;
+    var total = routes.reduce(function (a, r) { return a + (r.bags_supp || 0); }, 0);
+    $('bsResume').innerHTML = kpi(faites + ' / ' + routes.length, 'routes relevées') + kpi(total, 'bags supp') +
+      kpi(routes.filter(function (r) { return r.bags_supp > 0; }).length, 'routes concernées');
+    $('bsTri').textContent = e.desc ? 'Ordre : décroissant (Z → A) ⇅' : 'Ordre : croissant (A1 → A99) ⇅';
+    Array.prototype.forEach.call(document.querySelectorAll('.bs-filtres button'), function (b) {
+      b.classList.toggle('on', b.getAttribute('data-f') === e.filtre); b.setAttribute('aria-selected', b.getAttribute('data-f') === e.filtre);
+    });
+    var l = bsListe();
+    if (!routes.length) { el.innerHTML = '<div class="card muted">Aucune route au plan du ' + frDate(S.date) + '. Importez d\'abord le plan du jour.</div>'; return; }
+    el.className = 'list bs-liste';
+    el.innerHTML = l.length ? l.map(function (r) {
+      var x = r.releve, droite;
+      if (!x) droite = '<span class="pill bs-arelever">À relever</span>';
+      else if (!r.bags_supp) droite = '<span class="pill bs-zero">0 ✓</span>';
+      else droite = '<span class="bs-nb"><b>' + r.bags_supp + '</b>' + bsPastilles(x.couleurs) + (x.photo ? ' <span title="Photo enregistrée">📷</span>' : '') + '</span>';
+      return '<button class="item bs-item" onclick="App.bsOuvrir(\'' + jsq(r.route) + '\')"><span class="route-code">' + esc(r.route) + '</span>' +
+        '<span class="grow">' + esc(r.chauffeur || '—') + '<br><span class="muted">' + esc(r.dsp) + ' · ' + esc(r.vague) + (x && x.enAttente ? ' · ⏳ envoi en attente' : '') + '</span></span>' + droite + '</button>';
+    }).join('') : '<div class="item muted">Aucune route ne correspond.</div>';
+  }
+
+  // Fiche d'une route : nombre par couleur, photo, validation puis route suivante.
+  Screens.bagsuppRoute = function (p) {
+    var r = (S.day && S.day.routes || []).filter(function (x) { return x.route === p.route; })[0];
+    if (!r) return go('bagsupp', {}, true);
+    setHeader('Bags supp ' + r.route, true);
+    var x = r.releve, modif = bsDroitModif(r);
+    S.bsFiche = { route: r.route, couleurs: Object.assign({}, x ? x.couleurs : {}), photo: null, photoServeur: !!(x && x.photo) };
+    render('<div class="card"><div class="row"><div class="grow"><b class="bs-titre">' + esc(r.route) + '</b><br><span class="muted">' + esc(r.chauffeur || '(chauffeur non renseigné)') + ' · ' + esc(r.dsp) + ' · ' + esc(r.vague) + '</span></div>' +
+      (x ? '<span class="pill bs-zero">Relevée</span>' : '<span class="pill bs-arelever">À relever</span>') + '</div>' +
+      (x ? '<div class="muted" style="margin-top:8px">Relevé ' + (x.enAttente ? 'en attente d\'envoi' : 'par ' + esc(x.par) + (x.le ? ' à ' + new Date(x.le).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }) : '')) + '</div>' : '') +
+      '<div class="muted" style="margin-top:4px">Rappel : 9 sacs principaux + jusqu\'à 3 sacs suite séquence. Les bags supp sont les sacs ajoutés en plus.</div></div>' +
+      (modif ? '' : '<div class="card" style="border:2px solid var(--warn)">Départ validé depuis plus de 15 min : seul un manager peut modifier.</div>') +
+      '<div class="card"><b>Bags supp par couleur</b>' + COUL.map(function (c) {
+        return '<div class="counter"><span><span class="dot c-' + c + '"></span> ' + c + '</span>' + (modif
+          ? '<span class="row"><button aria-label="Retirer un ' + c + '" onclick="App.bsCompter(\'' + c + '\',-1)">−</button><output id="bs-' + c + '">0</output><button aria-label="Ajouter un ' + c + '" onclick="App.bsCompter(\'' + c + '\',1)">+</button></span>'
+          : '<output id="bs-' + c + '">0</output>') + '</div>';
+      }).join('') + '<div class="counter bs-total"><b>Total</b><output id="bsTotal">0</output></div></div>' +
+      '<div class="card" id="bsPhotoCarte"></div>');
+    dessinerFiche();
+  };
+  function bsTotalFiche() { var c = S.bsFiche.couleurs; return Object.keys(c).reduce(function (a, k) { return a + (c[k] || 0); }, 0); }
+  function dessinerFiche() {
+    var f = S.bsFiche; if (!f || !$('bsTotal')) return;
+    var r = S.day.routes.filter(function (x) { return x.route === f.route; })[0], modif = bsDroitModif(r);
+    COUL.forEach(function (c) { $('bs-' + c).textContent = f.couleurs[c] || 0; });
+    var t = bsTotalFiche(), aPhoto = !!f.photo || f.photoServeur;
+    $('bsTotal').textContent = t;
+    $('bsPhotoCarte').innerHTML = '<b>Photo preuve</b> <span class="muted">' + (t > 0 ? '(obligatoire dès 1 bag supp)' : '(facultative)') + '</span>' +
+      (f.photo ? '<img class="bs-apercu" src="' + f.photo + '" alt="Photo prise pour ' + esc(f.route) + '">' : '') +
+      (f.photoServeur && !f.photo ? '<div style="margin-top:8px"><button class="btn small ghost" onclick="App.bsVoirPhoto(\'' + jsq(f.route) + '\')">📷 Voir la photo enregistrée</button></div>' : '') +
+      (r.releve && r.releve.photoEffacee && !aPhoto ? '<div class="muted" style="margin-top:8px">Photo effacée (gardée 7 jours).</div>' : '') +
+      (modif ? '<label class="btn ghost bs-photo-btn">📸 ' + (aPhoto ? 'Reprendre la photo' : 'Prendre la photo') +
+        '<input type="file" class="mt-file-input" accept="image/*" capture="environment" onchange="App.bsPhoto(this)"></label>' : '');
+    setBar(modif ? '<button class="btn ' + (t > 0 && !aPhoto ? 'ghost' : 'ok') + '" onclick="App.bsValider()">' +
+      (t > 0 && !aPhoto ? 'Photo obligatoire pour valider' : 'Valider : ' + t + ' bag' + (t > 1 ? 's' : '') + ' supp') + '</button>' : '');
+  }
+  // Photo réduite à 1280 px (JPEG) : ~150 Ko, envoi rapide même en 4G faible, et place dans la file hors ligne.
+  function bsReduirePhoto(f) {
+    return chargerImage(f).then(function (img) {
+      return canvasReduit(img, 0, 0, img.naturalWidth, img.naturalHeight, 1280).toDataURL('image/jpeg', 0.6);
+    });
+  }
+  function bsAfficherPhoto(src, legende) {
+    App.bsFermerPhoto();
+    document.body.insertAdjacentHTML('beforeend', '<div id="bsVisionneuse" class="bs-visionneuse" role="dialog" aria-label="Photo bags supp" onclick="App.bsFermerPhoto()">' +
+      '<img src="' + src + '" alt="' + esc(legende) + '"><div class="bs-legende">' + esc(legende) + '</div>' +
+      '<button class="btn small" onclick="App.bsFermerPhoto()">Fermer</button></div>');
+  }
+
+  var ActionsBagsSupp = {
+    bsChercher: function (v) { bsEtat().q = v; bsEtat().y = 0; dessinerBagsSupp(); },
+    bsTri: function () { var e = bsEtat(); e.desc = !e.desc; dessinerBagsSupp(); },
+    bsFiltre: function (f) { bsEtat().filtre = f; bsEtat().y = 0; dessinerBagsSupp(); },
+    bsOuvrir: function (route) { bsEtat().y = window.scrollY; go('bagsuppRoute', { route: route }); },
+    bsCompter: function (c, d) {
+      var f = S.bsFiche; f.couleurs[c] = Math.max(0, (f.couleurs[c] || 0) + d);
+      if (bsTotalFiche() > BAGS_SUPP_MAX) { f.couleurs[c] -= d; return flash(BAGS_SUPP_MAX + ' bags supp au maximum par route', 'warn'); }
+      dessinerFiche();
+    },
+    bsPhoto: function (input) {
+      var fichier = input.files && input.files[0]; input.value = '';
+      if (!fichier) return;
+      flash('Préparation de la photo…');
+      bsReduirePhoto(fichier).then(function (data) {
+        if (!S.bsFiche) return;
+        S.bsFiche.photo = data; dessinerFiche(); flash('Photo prête');
+      }, function () { flash('Photo illisible : reprenez-la', 'bad'); });
+    },
+    bsValider: function () {
+      var f = S.bsFiche, t = bsTotalFiche();
+      if (t > 0 && !f.photo && !f.photoServeur) return flash('Photo obligatoire dès 1 bag supp', 'bad');
+      var couleurs = {}; Object.keys(f.couleurs).forEach(function (c) { if (f.couleurs[c] > 0) couleurs[c] = f.couleurs[c]; });
+      var payload = { date: S.date, route: f.route, couleurs: couleurs };
+      if (f.photo) payload.photo = f.photo.replace(/^data:image\/[a-z]+;base64,/, '');
+      try { mettreEnFile('saveBagsSupp', payload, 'Bags supp ' + f.route + ' = ' + t); }
+      catch (e) { return flash('Mémoire du téléphone pleine : attendez que les envois en attente partent, puis réessayez', 'bad'); }
+      flash(f.route + ' : ' + t + ' bag' + (t > 1 ? 's' : '') + ' supp enregistré' + (t > 1 ? 's' : ''));
+      if (S.current && S.current.params.retour) return App.back();   // ouvert depuis l'écran Départ : on y revient
+      // Route suivante de la liste (même recherche, même filtre, même ordre) : on enchaîne les vérifications.
+      var l = bsListe().map(function (r) { return r.route; }), i = l.indexOf(f.route);
+      var suivante = bsEtat().filtre === 'arelever' ? l[0] : (i >= 0 ? l[i + 1] : null);
+      if (suivante && suivante !== f.route) go('bagsuppRoute', { route: suivante }, true);
+      else App.back();
+    },
+    bsVoirPhoto: function (route, date) {
+      date = date || S.date;
+      var r = date === S.date && S.day ? S.day.routes.filter(function (x) { return x.route === route; })[0] : null;
+      if (r && r.releve && r.releve.photoLocale) return bsAfficherPhoto(r.releve.photoLocale, route + ' · photo en attente d\'envoi');
+      api('getBagsSuppPhoto', { date: date, route: route }).then(function (p) {
+        bsAfficherPhoto('data:' + p.mime + ';base64,' + p.data, route + ' · ' + frDate(date) + (p.par ? ' · ' + p.par : '') +
+          (p.le ? ' · ' + new Date(p.le).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }) : ''));
+      }).catch(showError);
+    },
+    bsFermerPhoto: function () { var v = $('bsVisionneuse'); if (v) v.remove(); }
+  };
   // ------------------------------------------------------------ actions
   var App = window.App = {
     stockReessayer: function () { stockReessayer(); },
@@ -3800,11 +4098,6 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
       if (!x) return; var i = COUL.indexOf(x.couleur); x.couleur = i === COUL.length - 1 ? '' : COUL[i + 1]; drawPending();
     },
     count: function (c, d) { var sc = S.scan; sc.comptages[c] = Math.max(0, (sc.comptages[c] || 0) + d); drawPending(); },
-    bagSupp: function (d) {
-      var r = S.scan.route, v = Math.max(0, r.bags_supp + d);
-      mettreEnFile('setBagsSupp', { date: S.date, route: r.route, valeur: v }, 'Bags supp ' + r.route + ' = ' + v);
-      r.bags_supp = v; $('bsupp').textContent = v; drawCompteur(); drawRecap();
-    },
     sendScan: function (terminer) {
       var sc = S.scan;
       if (terminer) {
@@ -4156,7 +4449,7 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
       api('setYardCategories', { categories: $('ycats').value.split('\n') }).then(function (r) { S.yard.categories = r.categories; flash('Liste enregistrée'); }).catch(showError);
     }
   };
-
+  Object.assign(App, ActionsBagsSupp);
   // ------------------------------------------------------------ application installable
   var installEvt = null;
   var standalone = window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
