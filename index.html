@@ -9,9 +9,9 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="MyT Log">
 <link rel="manifest" href="manifest.webmanifest">
-<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="apple-touch-icon" href="apple-touch-icon.png?v=log">
 <link rel="icon" type="image/svg+xml" href="logo/icon-mytendron.svg">
-<link rel="icon" type="image/png" href="icon-192.png">
+<link rel="icon" type="image/png" href="icon-192.png?v=log">
 <title>My Tendron Logistique</title>
 <script>
 /* ======================================================================
@@ -277,8 +277,9 @@ function calculerMidday(y) {
       .concat((sortantes[g.vague] || []).map(function (x) { return yardCourt(x.route) + ' partie en ' + x.vers; }))
       .concat((y.retirees || []).filter(function (x) { return x.vague === g.vague; }).map(function (x) { return yardCourt(x.route) + ' retirée'; }));
     var complete = !absentes.length && !nonPointees.length;
-    var auto = enRetard.map(function (r) { return yardCourt(r.route) + ' retard Loading +' + r.retard + ' min'; })
-      .concat((y.signalements || []).filter(function (x) { return x.vague === g.vague; }).map(function (x) { return (x.route ? yardCourt(x.route) + ' ' : '') + x.categorie + (x.commentaire ? ' (' + x.commentaire + ')' : ''); }));
+    // Risques OTD pré-remplis : signalements du Yard seulement. Les lignes « retard Loading +n min » ont été retirées
+    // (retour équipe AM du 16/12) ; les retards restent comptés dans Late et annoncés en direct sur Slack AM.
+    var auto = (y.signalements || []).filter(function (x) { return x.vague === g.vague; }).map(function (x) { return (x.route ? yardCourt(x.route) + ' ' : '') + x.categorie + (x.commentaire ? ' (' + x.commentaire + ')' : ''); });
     var notes = g.midday || {};
     lignes.push({
       vague: g.vague, wave: 'Wave ' + (String(g.vague).match(/\d+/) || [''])[0],
@@ -352,6 +353,7 @@ function createCore(store, opts) {
   function nowIso() { return opts.now().toISOString(); }
   // Journal d'audit : chaque écriture ajoute une ligne (qui, quoi, quand, avant / après).
   var journal = [];
+  var jetonRenouvele = null;
   function trace(me, action, date, route, details) {
     journal.push({ horodatage: nowIso(), par: me.identifiant, action: action, date: date || '', route: route || '',
       details: typeof details === 'string' ? details : JSON.stringify(details || {}) });
@@ -380,6 +382,8 @@ function createCore(store, opts) {
     if (!user || !isTrue(user.actif)) throw err('SESSION_EXPIREE');
     // « Déconnecter tous les appareils » ou changement de PIN : les anciennes sessions ne valent plus rien.
     if (s(u.v) !== s(user.session_v)) throw err('SESSION_EXPIREE');
+    // Session glissante : jeton prolongé, rendu avec la réponse (voir handle).
+    if (u.renouveler) jetonRenouvele = opts.makeToken(s(user.identifiant), s(user.role), s(user.session_v));
     // Le PIN provisoire doit être changé avant toute autre action (vérifié ici, pas seulement à l'écran).
     if (isTrue(user.changer_pin) && !sansChangementPin) throw err('CHANGER_PIN');
     // Limite d'appels par compte : protège l'API publique contre les appels en masse.
@@ -615,7 +619,26 @@ function createCore(store, opts) {
     });
     if (ajout.length) store.append('Routes', ajout);
     trace(me, 'Import du plan', date, '', { ajoutees: ajout.length, misesAJour: maj });
-    return { ajoutees: ajout.length, misesAJour: maj, total: Object.keys(vus).length };
+    return { ajoutees: ajout.length, misesAJour: maj, total: Object.keys(vus).length, cargo: annoncerCargos(date, me) };
+  }
+
+  // Routes Cargo du plan (colonne Vague = « Cargo ») annoncées à la Night sur Slack, pour qu'elle les laisse en bas du quai.
+  // Un seul message par jour, renvoyé seulement si la liste change (plan téléversé de nouveau ou corrigé).
+  function routeCargoCourte(route) { return yardCourt(route).replace(/^([A-Z]+)(\d)$/, '$10$2'); }   // CA_A1 -> A01
+  function annoncerCargos(date, me) {
+    var routes = store.read('Routes').filter(function (r) { return s(r.date) === date && /cargo/i.test(s(r.vague)); })
+      .map(function (r) { return routeCargoCourte(s(r.route)); });
+    routes.sort(function (a, b) { return a.localeCompare(b, 'fr', { numeric: true }); });
+    var res = { routes: routes, slack: false, dejaEnvoye: false };
+    if (!routes.length) return res;
+    var cle = 'cargo_slack_' + date, liste = routes.join(', ');
+    if (lireParam(cle, '') === liste) { res.dejaEnvoye = true; return res; }
+    if (!opts.slack || !(opts.slack.get('NIGHT') || opts.slack.get())) return res;
+    var texte = ':package: *Cargos du ' + date.split('-').reverse().join('/') + '* : les routes cargos à laisser en bas du quai sont les routes ' +
+      liste + ' svp (' + routes.length + ' route' + (routes.length > 1 ? 's' : '') + ', envoyé par l\'app à l\'import du plan par ' + me.nom + ')';
+    try { res.slack = !!opts.slack.envoyer(texte, 'NIGHT'); } catch (e) { res.slack = false; }
+    if (res.slack) { ecrireParam(cle, liste, me); trace(me, 'Slack cargos Night', date, '', { routes: liste }); }
+    return res;
   }
 
   function saveRoute(req) {
@@ -1763,14 +1786,16 @@ function createCore(store, opts) {
       try {
         var fn = handlers[req && req.action];
         if (!fn) throw err('Action inconnue.');
-        journal = [];
+        journal = []; jetonRenouvele = null;
         var run = function () {
           var r = fn(req);
           if (journal.length) { try { store.append('Journal', journal); } catch (e) { /* onglet Journal absent : relancer installer */ } }
           return r;
         };
         var data = ecritures[req.action] && withLock ? withLock(run) : run();
-        return { ok: true, data: data };
+        var rep = { ok: true, data: data };
+        if (jetonRenouvele && !(data && data.token)) rep.jeton = jetonRenouvele;   // changePin, deconnecterPartout : leur jeton prime
+        return rep;
       } catch (e) {
         return { ok: false, error: e.userMessage ? e.message : 'Erreur serveur : ' + (e && e.message) };
       }
@@ -1853,7 +1878,7 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
 <script>
 (function () {
   'use strict';
-  var VERSION = '2.6.1';
+  var VERSION = '2.6.2';
   var SITE = THEME.site;
   // Stations proposées. Seule la station configurée (SITE) a ses données ; les autres affichent un message d'attente.
   var STATIONS = [SITE, 'DWV7 · Bourges'];
@@ -2026,6 +2051,8 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
       if (!res.ok && res.error === 'SESSION_EXPIREE') { if (memeSession) App.logout(); throw new Error('Session expirée, reconnectez-vous.'); }
       if (!res.ok && res.error === 'CHANGER_PIN') { if (memeSession) go('changePin', {}, true); throw new Error('Choisissez d\'abord votre code PIN personnel.'); }
       if (!res.ok) { var e = new Error(res.error); e.reseau = res.reseau; throw e; }
+      // Session prolongée par le serveur : on garde le nouveau jeton (seulement si la session n'a pas changé entre-temps).
+      if (res.jeton && memeSession) LS.setItem('sacs_token', res.jeton);
       if (!LECTURES.test(action)) {
         invaliderLectures();   // un mouvement, un inventaire, un départ… rend les synthèses en mémoire périmées
         if (payload && payload.date) LS.removeItem('sacs_day_' + payload.date);   // une écriture rend la copie locale périmée
@@ -3848,7 +3875,10 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
     importPlan: function () {
       var d = $('planDate').value;
       api('importPlan', { date: d, lignes: S.plan.lignes }).then(function (r) {
-        flash(r.ajoutees + ' ajoutée(s), ' + r.misesAJour + ' mise(s) à jour');
+        var c = r.cargo || { routes: [] };
+        var cargo = !c.routes.length ? '' : c.slack ? ' · ' + c.routes.length + ' cargo(s) envoyé(s) à la Night sur Slack'
+          : c.dejaEnvoye ? ' · cargos déjà envoyés à la Night' : ' · ' + c.routes.length + ' cargo(s), Slack Night non envoyé';
+        flash(r.ajoutees + ' ajoutée(s), ' + r.misesAJour + ' mise(s) à jour' + cargo);
         S.date = d; S.stack = []; go('home', {}, true);
       }).catch(showError);
     },
