@@ -633,10 +633,12 @@ function createCore(store, opts) {
     if (!routes.length) return res;
     var cle = 'cargo_slack_' + date, liste = routes.join(', ');
     if (lireParam(cle, '') === liste) { res.dejaEnvoye = true; return res; }
-    if (!opts.slack || !(opts.slack.get('NIGHT') || opts.slack.get())) return res;
-    var texte = ':package: *Cargos du ' + date.split('-').reverse().join('/') + '* : les routes cargos à laisser en bas du quai sont les routes ' +
+    // Lien « cargos » (appli Slack du Yard, salon Night Shift) en priorité, sinon le lien Night Shift de l'inventaire.
+    var canal = opts.slack && opts.slack.get('CARGO') ? 'CARGO' : 'NIGHT';
+    if (!opts.slack || !(opts.slack.get(canal) || opts.slack.get())) return res;
+    var texte = ':bike: *Cargos du ' + date.split('-').reverse().join('/') + '* : les routes cargos à laisser en bas du quai sont les routes ' +
       liste + ' svp (' + routes.length + ' route' + (routes.length > 1 ? 's' : '') + ', envoyé par l\'app à l\'import du plan par ' + me.nom + ')';
-    try { res.slack = !!opts.slack.envoyer(texte, 'NIGHT'); } catch (e) { res.slack = false; }
+    try { res.slack = !!opts.slack.envoyer(texte, canal); } catch (e) { res.slack = false; }
     if (res.slack) { ecrireParam(cle, liste, me); trace(me, 'Slack cargos Night', date, '', { routes: liste }); }
     return res;
   }
@@ -1373,12 +1375,13 @@ function createCore(store, opts) {
   // ------------------------------------------------------- Slack (phase 4)
   // Deux canaux Slack : le principal (clôture, alertes) et « AM » (Yard) ; sans lien AM, le Yard écrit dans le principal.
   // Trois canaux : principal (clôture, alertes), « AM » (Yard), « NIGHT » (inventaire mensuel des matériels).
-  var NOMS_CANAUX = { AM: 'salon AM, Yard', NIGHT: 'salon Night Shift, inventaire' };
-  function canalSlack(req) { var c = s(req.canal); return c === 'AM' || c === 'NIGHT' ? c : ''; }
+  // + « CARGO » (salon Night Shift, message cargos envoyé par l'appli Slack du Yard).
+  var NOMS_CANAUX = { AM: 'salon AM, Yard', NIGHT: 'salon Night Shift, inventaire', CARGO: 'salon Night Shift, cargos' };
+  function canalSlack(req) { var c = s(req.canal); return c === 'AM' || c === 'NIGHT' || c === 'CARGO' ? c : ''; }
   function getSlack(req) {
     auth(req, 'admin');
     return { configure: !!(opts.slack && opts.slack.get()), configureAm: !!(opts.slack && opts.slack.get('AM')),
-      configureNight: !!(opts.slack && opts.slack.get('NIGHT')) };
+      configureNight: !!(opts.slack && opts.slack.get('NIGHT')), configureCargo: !!(opts.slack && opts.slack.get('CARGO')) };
   }
   function setSlack(req) {
     var me = auth(req, 'admin'), url = s(req.url), canal = canalSlack(req);
@@ -1878,7 +1881,7 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
 <script>
 (function () {
   'use strict';
-  var VERSION = '2.6.2';
+  var VERSION = '2.6.3';
   var SITE = THEME.site;
   // Stations proposées. Seule la station configurée (SITE) a ses données ; les autres affichent un message d'attente.
   var STATIONS = [SITE, 'DWV7 · Bourges'];
@@ -3154,7 +3157,12 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
         '<h2 style="margin-top:18px">Slack · salon Night Shift (inventaire)</h2><p>' + (r.configureNight ? '<b style="color:var(--ok)">Connecté ✔</b> : rappel de fin de mois et rapport de l\'inventaire des matériels.' : 'Non configuré : le rappel et le rapport d\'inventaire partent dans le canal principal.') + '</p>' +
         '<input id="slackNightUrl" placeholder="https://hooks.slack.com/services/…" autocomplete="off"><div style="height:8px"></div>' +
         '<div class="grid2"><button class="btn" onclick="App.setSlack(false,\'NIGHT\')">Enregistrer</button><button class="btn ghost" onclick="App.testSlack(\'NIGHT\')">Envoyer un test</button></div>' +
-        (r.configureNight ? '<div style="height:8px"></div><button class="btn small ghost" onclick="App.setSlack(true,\'NIGHT\')">Désactiver le salon Night Shift</button>' : '');
+        (r.configureNight ? '<div style="height:8px"></div><button class="btn small ghost" onclick="App.setSlack(true,\'NIGHT\')">Désactiver le salon Night Shift</button>' : '') +
+        '<h2 style="margin-top:18px">Slack · salon Night Shift (cargos)</h2><p>' + (r.configureCargo ? '<b style="color:var(--ok)">Connecté ✔</b> : routes cargos envoyées à l\'import du plan.' : 'Non configuré : le message cargos part avec le lien Night Shift de l\'inventaire.') + '</p>' +
+        '<p class="muted">Pour que le message vienne de l\'appli du Yard : dans l\'appli Slack Yard, ajoutez un webhook entrant vers le salon night-shift et collez son lien ici.</p>' +
+        '<input id="slackCargoUrl" placeholder="https://hooks.slack.com/services/…" autocomplete="off"><div style="height:8px"></div>' +
+        '<div class="grid2"><button class="btn" onclick="App.setSlack(false,\'CARGO\')">Enregistrer</button><button class="btn ghost" onclick="App.testSlack(\'CARGO\')">Envoyer un test</button></div>' +
+        (r.configureCargo ? '<div style="height:8px"></div><button class="btn small ghost" onclick="App.setSlack(true,\'CARGO\')">Désactiver le lien cargos</button>' : '');
     }).catch(function () {});
     api('listUsers').then(function (us) {
       $('ulist').innerHTML = '<div class="list">' + us.map(function (u) {
@@ -3900,7 +3908,7 @@ if (typeof module !== 'undefined') module.exports = { parsePlanRows: parsePlanRo
       telecharger(lignes, 'ecarts-sacs-' + S.date + '.csv');
     },
     setSlack: function (off, canal) {
-      api('setSlack', { canal: canal || '', url: off ? '' : $({ AM: 'slackAmUrl', NIGHT: 'slackNightUrl' }[canal] || 'slackUrl').value.trim() }).then(function (r) { flash(r.configure ? 'Slack connecté' : 'Slack désactivé'); go('users', {}, true); }).catch(showError);
+      api('setSlack', { canal: canal || '', url: off ? '' : $({ AM: 'slackAmUrl', NIGHT: 'slackNightUrl', CARGO: 'slackCargoUrl' }[canal] || 'slackUrl').value.trim() }).then(function (r) { flash(r.configure ? 'Slack connecté' : 'Slack désactivé'); go('users', {}, true); }).catch(showError);
     },
     testSlack: function (canal) { api('testSlack', { canal: canal || '' }).then(function () { flash('Message de test envoyé dans Slack'); }).catch(showError); },
     debloquer: function (id) { api('debloquer', { identifiant: id }).then(function () { flash(id + ' débloqué'); }).catch(showError); },
